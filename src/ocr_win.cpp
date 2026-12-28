@@ -18,7 +18,8 @@
 #  include <QBuffer>
 #  include <QDebug>
 #  include <QMetaObject>
-#  include <thread>
+#  include <QFutureWatcher>
+#  include <QtConcurrent/QtConcurrentRun>
 
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Imaging;
@@ -87,6 +88,11 @@ static void ensureApartment() {
     }
 }
 
+struct OcrResult {
+    QList<OcrLine> lines;
+    QString error;
+};
+
 }  // namespace
 
 namespace WindowsOcr {
@@ -141,13 +147,21 @@ QList<OcrLine> recognize(const QImage& img, QString* error) {
 
 void recognizeAsync(const QImage& img, QObject* ctx,
                     const std::function<void(QList<OcrLine>, QString)>& done) {
-    std::thread th([img, ctx, done]() {
-        QString err;
-        const QList<OcrLine> lines = recognize(img, &err);
-        QMetaObject::invokeMethod(ctx, [done, lines, err]() { done(lines, err); },
-                                  Qt::QueuedConnection);
+    if (!ctx)
+        return;
+    // 用有界的线程池 + 以 ctx 为父对象的 watcher 投递结果：
+    // ctx 提前销毁时 watcher/连接随之销毁，工作线程不再持有可能悬空的裸指针。
+    auto* watcher = new QFutureWatcher<OcrResult>(ctx);
+    QObject::connect(watcher, &QFutureWatcher<OcrResult>::finished, ctx, [watcher, done]() {
+        const OcrResult r = watcher->result();
+        watcher->deleteLater();
+        done(r.lines, r.error);
     });
-    th.detach();
+    watcher->setFuture(QtConcurrent::run([img]() {
+        OcrResult r;
+        r.lines = recognize(img, &r.error);
+        return r;
+    }));
 }
 
 }  // namespace WindowsOcr

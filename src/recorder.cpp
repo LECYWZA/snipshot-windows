@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QDebug>
 #include <QStandardPaths>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #  include <QCoreApplication>
@@ -37,7 +38,7 @@ static QString findFfmpeg(const Settings& st) {
         candidates << onPath;
     candidates << "E:/Tools/ffmpeg/ffmpeg.exe";
     for (const QString& c : candidates) {
-        if (QFileInfo::exists(c))
+        if (QFileInfo(c).isFile())
             return c;
     }
     return QString();
@@ -50,7 +51,7 @@ QString ScreenRecorder::newFilePath() {
         dir = Settings::defaultRecordDir();
     QDir().mkpath(dir);
     return dir + "/SnipShot_" +
-           QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".mp4";
+           QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + ".mp4";
 }
 
 bool ScreenRecorder::start() {
@@ -64,6 +65,11 @@ bool ScreenRecorder::start() {
     }
 
     const QString file = newFilePath();
+    const QString outDir = QFileInfo(file).absolutePath();
+    if (!QDir().mkpath(outDir)) {
+        emit error(QStringLiteral("无法创建录屏保存目录：") + outDir);
+        return false;
+    }
     QStringList args{
         "-hide_banner", "-loglevel", "warning", "-y",
         "-f", "gdigrab",
@@ -74,47 +80,65 @@ bool ScreenRecorder::start() {
         "-preset", "veryfast",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
+        // 多显示器虚拟桌面可能是奇数宽/高（本机 3840x1083），
+        // yuv420p + libx264 要求宽高均为偶数，否则编码器直接失败产出 0 字节文件。
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-movflags", "+faststart",
         file
     };
 
-    m_proc = new QProcess(this);
-    m_proc->setProcessChannelMode(QProcess::MergedChannels);
-    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
-        const QString out = QString::fromLocal8Bit(m_proc->readAll()).trimmed();
+    QProcess* proc = new QProcess(this);
+    m_proc = proc;
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        if (m_proc != proc)
+            return;
+        const QString out = QString::fromLocal8Bit(proc->readAll()).trimmed();
         if (!out.isEmpty())
             qInfo() << "[ffmpeg]" << out;
     });
-    connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+    connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus status) {
+        // 只处理当前这一次录制进程的信号，旧的/迟到的信号不能清掉新录制的状态。
+        if (m_proc != proc)
+            return;
         const bool wasStopping = m_stopping;
+        const bool forced = m_forcedStop;
+        const bool normalExit = status == QProcess::NormalExit && code == 0;
         m_recording = false;
         m_stopping = false;
-        if (m_proc)
-            m_proc->deleteLater();
+        m_forcedStop = false;
+        proc->deleteLater();
         m_proc = nullptr;
+        // 无论正常结束、被强制结束还是异常崩溃，都要释放防息屏/防睡眠。
+        SetThreadExecutionState(ES_CONTINUOUS);
         if (wasStopping) {
-            m_lastFile = m_file;
-            qInfo() << "录屏结束:" << m_lastFile;
-            emit finished(m_lastFile);
+            if (forced || !normalExit) {
+                qWarning() << "录屏未正常收尾:" << m_file << "code" << code << "forced" << forced;
+                emit error(QStringLiteral("录屏已停止，但 ffmpeg 未正常收尾，文件可能不完整：") + m_file);
+            } else {
+                m_lastFile = m_file;
+                qInfo() << "录屏结束:" << m_lastFile;
+                emit finished(m_lastFile);
+            }
         } else if (status == QProcess::CrashExit || code != 0) {
-            emit error(QStringLiteral("录屏进程意外退出（代码 %1）").arg(code));
+            emit error(QStringLiteral("录屏进程意外退出（代码 %1），文件可能不完整：%2").arg(code).arg(m_file));
         } else {
             m_lastFile = m_file;
             emit finished(m_lastFile);
         }
     });
-    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) {
-            m_recording = false;
-            emit error(QStringLiteral("ffmpeg 启动失败"));
-        }
-    });
 
-    m_proc->start(ffmpeg, args);
-    if (!m_proc->waitForStarted(4000)) {
-        emit error(QStringLiteral("ffmpeg 启动超时"));
-        m_proc->deleteLater();
+    m_stopping = false;
+    m_forcedStop = false;
+    proc->start(ffmpeg, args);
+    if (!proc->waitForStarted(4000)) {
+        const QString why = proc->errorString();
+        proc->disconnect(this);
+        proc->deleteLater();
         m_proc = nullptr;
+        m_recording = false;
+        SetThreadExecutionState(ES_CONTINUOUS);
+        emit error(QStringLiteral("ffmpeg 启动失败：") + why);
         return false;
     }
 
@@ -128,19 +152,38 @@ bool ScreenRecorder::start() {
     return true;
 }
 
-void ScreenRecorder::stop() {
-    if (!m_recording || !m_proc)
-        return;
+bool ScreenRecorder::stop() {
+    if (!m_recording || !m_proc || m_stopping)
+        return false;
     m_stopping = true;
+    QProcess* proc = m_proc;
     // ffmpeg 交互命令：q 正常收尾并写 moov，避免 mp4 损坏
-    m_proc->write("q\n");
-    m_proc->closeWriteChannel();
-    if (!m_proc->waitForFinished(8000)) {
-        qWarning() << "ffmpeg 未在 8 秒内退出，强制结束";
-        m_proc->kill();
-        m_proc->waitForFinished(2000);
+    proc->write("q\n");
+    proc->closeWriteChannel();
+    // 不给 UI 线程死等：正常情况由 finished 信号收尾；8 秒仍未退出再强制结束。
+    QTimer::singleShot(8000, this, [this, proc]() {
+        if (m_proc == proc && proc->state() != QProcess::NotRunning) {
+            qWarning() << "ffmpeg 未在 8 秒内退出，强制结束";
+            m_forcedStop = true;
+            proc->kill();
+        }
+    });
+    return true;
+}
+
+void ScreenRecorder::stopAndWait(int timeoutMs) {
+    if (!m_proc)
+        return;
+    QProcess* proc = m_proc;
+    if (!m_stopping)
+        stop();
+    if (proc->state() != QProcess::NotRunning) {
+        if (!proc->waitForFinished(timeoutMs)) {
+            m_forcedStop = true;
+            proc->kill();
+            proc->waitForFinished(2000);
+        }
     }
-    SetThreadExecutionState(ES_CONTINUOUS);
 }
 
 #else  // ---------------- Linux (GNOME Shell) ----------------
@@ -198,9 +241,9 @@ bool ScreenRecorder::start() {
     return true;
 }
 
-void ScreenRecorder::stop() {
+bool ScreenRecorder::stop() {
     if (!m_recording)
-        return;
+        return false;
     QDBusConnection bus = QDBusConnection::sessionBus();
     QDBusMessage msg = QDBusMessage::createMethodCall(
         "org.gnome.Shell.Screencast",
@@ -220,6 +263,12 @@ void ScreenRecorder::stop() {
         qInfo() << "录屏结束:" << m_lastFile;
         emit finished(m_lastFile);
     });
+    return true;
+}
+
+void ScreenRecorder::stopAndWait(int timeoutMs) {
+    Q_UNUSED(timeoutMs);
+    stop();
 }
 
 #endif

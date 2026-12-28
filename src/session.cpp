@@ -160,6 +160,7 @@ void CaptureSession::beginSelectionResize(int handle, const QPoint& global) {
         return;
     m_selResizing = true;
     m_selHandle = handle;
+    m_selResizeOrig = selection();
     m_selLast = global;
     m_selected = -1;
     m_editing = -1;
@@ -170,7 +171,9 @@ void CaptureSession::beginSelectionResize(int handle, const QPoint& global) {
 void CaptureSession::updateSelectionResize(const QPoint& global) {
     if (!m_selResizing)
         return;
-    QRect r = selection();
+    // 每次从按下手柄时的原始矩形重新计算，而不是基于上一次的结果。
+    // 这样拖过对边（翻转方向）后仍以原来的固定边为锚点，不会跳变。
+    QRect r = m_selResizeOrig;
     switch (m_selHandle) {
     case TopLeft: r.setTopLeft(global); break;
     case TopRight: r.setTopRight(global); break;
@@ -182,14 +185,50 @@ void CaptureSession::updateSelectionResize(const QPoint& global) {
     case Right: r.setRight(global.x()); break;
     default: break;
     }
-    r = r.normalized();
-    if (r.width() < 8) r.setWidth(8);
-    if (r.height() < 8) r.setHeight(8);
-    if (r.left() < m_desk.left()) r.setLeft(m_desk.left());
-    if (r.top() < m_desk.top()) r.setTop(m_desk.top());
-    if (r.right() > m_desk.right()) r.setRight(m_desk.right());
-    if (r.bottom() > m_desk.bottom()) r.setBottom(m_desk.bottom());
-    m_sel = r;
+    const QRect orig = m_selResizeOrig;
+    QRect n = r.normalized();
+    const bool leftEdge = m_selHandle == Left || m_selHandle == TopLeft ||
+                          m_selHandle == BottomLeft;
+    const bool rightEdge = m_selHandle == Right || m_selHandle == TopRight ||
+                           m_selHandle == BottomRight;
+    if (leftEdge && n.width() < 8) {
+        // 左/上边被拖动：保留原始右边为固定锚点，在另一侧补足最小宽度。
+        if (r.left() <= orig.right())
+            n.setLeft(n.right() - 7);
+        else
+            n.setRight(n.left() + 7);
+    } else if (rightEdge && n.width() < 8) {
+        if (r.right() >= orig.left())
+            n.setRight(n.left() + 7);
+        else
+            n.setLeft(n.right() - 7);
+    } else if (n.width() < 8) {
+        n.setWidth(8);
+    }
+    const bool topEdge = m_selHandle == Top || m_selHandle == TopLeft ||
+                         m_selHandle == TopRight;
+    const bool bottomEdge = m_selHandle == Bottom || m_selHandle == BottomLeft ||
+                            m_selHandle == BottomRight;
+    if (topEdge && n.height() < 8) {
+        if (r.top() <= orig.bottom())
+            n.setTop(n.bottom() - 7);
+        else
+            n.setBottom(n.top() + 7);
+    } else if (bottomEdge && n.height() < 8) {
+        if (r.bottom() >= orig.top())
+            n.setBottom(n.top() + 7);
+        else
+            n.setTop(n.bottom() - 7);
+    } else if (n.height() < 8) {
+        n.setHeight(8);
+    }
+    if (n.left() < m_desk.left()) n.setLeft(m_desk.left());
+    if (n.top() < m_desk.top()) n.setTop(m_desk.top());
+    if (n.right() > m_desk.right()) n.setRight(m_desk.right());
+    if (n.bottom() > m_desk.bottom()) n.setBottom(m_desk.bottom());
+    if (n.width() < 8) n.setWidth(8);
+    if (n.height() < 8) n.setHeight(8);
+    m_sel = n;
     emit changed();
 }
 
@@ -594,13 +633,30 @@ void CaptureSession::moveSelected(const QPoint& global, const QPoint& delta) {
     emit changed();
 }
 
+void CaptureSession::beginAnnotationResize(int handle) {
+    if (m_selected < 0 || m_selected >= m_anns.size())
+        return;
+    const Ann& a = m_anns[m_selected];
+    if (a.locked || a.tool == Pen)
+        return;
+    m_resizeHandle = handle;
+    m_resizeOrig = a.rect;
+    m_resizeOrigA = a.a;
+    m_resizeOrigB = a.b;
+}
+
 void CaptureSession::resizeSelected(int handle, const QPoint& global) {
     if (m_selected < 0 || m_selected >= m_anns.size())
         return;
     Ann& a = m_anns[m_selected];
+    if (a.locked || a.tool == Pen)
+        return;
+    if (m_resizeHandle != handle)
+        beginAnnotationResize(handle);
     const QPointF c = rotCenter(a);
     const QPointF local = rotatePoint(global, c, -a.rotation);
-    QRectF r = a.rect;
+    const QRectF orig = m_resizeOrig;
+    QRectF r = orig;
     switch (handle) {
     case TopLeft: r.setTopLeft(local); break;
     case TopRight: r.setTopRight(local); break;
@@ -612,21 +668,25 @@ void CaptureSession::resizeSelected(int handle, const QPoint& global) {
     case Right: r.setRight(local.x()); break;
     default: break;
     }
-    const QRectF old = a.rect;
-    a.rect = r.normalized();
-    if (a.tool == Arrow && old.width() > 0 && old.height() > 0) {
-        // 箭头按原比例映射端点，避免缩放时方向翻转
+    // r 保留拖动后的原始方向（可以宽/高为负），用它映射箭头端点，
+    // 这样拖过对边时固定端仍在原位、箭头自然翻转，水平/垂直箭头也不会被拉成对角线。
+    const QRectF raw = r;
+    QRectF nr = r.normalized();
+    if (nr.width() < 1.0) nr.setWidth(1.0);
+    if (nr.height() < 1.0) nr.setHeight(1.0);
+    a.rect = nr;
+    if (a.tool == Arrow) {
         auto mapPoint = [&](const QPointF& p) {
-            const qreal fx = (p.x() - old.left()) / old.width();
-            const qreal fy = (p.y() - old.top()) / old.height();
-            return QPointF(a.rect.left() + fx * a.rect.width(),
-                           a.rect.top() + fy * a.rect.height());
+            const qreal fx = orig.width() > 0 ? (p.x() - orig.left()) / orig.width() : 0.5;
+            const qreal fy = orig.height() > 0 ? (p.y() - orig.top()) / orig.height() : 0.5;
+            return QPointF(raw.left() + fx * raw.width(),
+                           raw.top() + fy * raw.height());
         };
-        a.a = mapPoint(a.a);
-        a.b = mapPoint(a.b);
+        a.a = mapPoint(m_resizeOrigA);
+        a.b = mapPoint(m_resizeOrigB);
     } else {
-        a.a = a.rect.topLeft();
-        a.b = a.rect.bottomRight();
+        a.a = nr.topLeft();
+        a.b = nr.bottomRight();
     }
     emit changed();
 }
@@ -674,6 +734,7 @@ void CaptureSession::undo() {
             continue;
         m_anns.removeAt(i);
         m_selected = -1;
+        m_resizeHandle = NoHandle;
         emit changed();
         break;
     }
@@ -705,6 +766,7 @@ void CaptureSession::deleteSelected() {
         return;
     m_anns.removeAt(m_selected);
     m_selected = -1;
+    m_resizeHandle = NoHandle;
     m_editing = -1;
     emit textEditingFinished();
     emit changed();

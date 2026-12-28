@@ -36,6 +36,7 @@ protected:
 
 private:
     QPoint toGlobal(const QPoint& local) const;
+    bool toolbarShown() const;
     QRect toolbarRect(bool tools) const;
     QRect toolbarRectFor(const QRect& selection, bool tools) const;
     int toolbarHit(const QPoint& local, bool tools) const;

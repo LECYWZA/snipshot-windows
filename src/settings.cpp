@@ -28,7 +28,9 @@ Settings Settings::load() {
     st.apiKey   = s.value("api/key", st.apiKey).toString();
     st.model    = s.value("api/model", st.model).toString();
     st.translateTarget = s.value("translate/target", st.translateTarget).toString();
-    st.saveDir  = s.value("save/dir", defaultSaveDir()).toString();
+    st.saveDir  = s.value("save/dir", defaultSaveDir()).toString().trimmed();
+    if (st.saveDir.isEmpty())
+        st.saveDir = defaultSaveDir();
     st.hkSnip       = s.value("hotkey/snip", st.hkSnip).toString();
     st.hkPin        = s.value("hotkey/pin", st.hkPin).toString();
     st.hkTogglePins = s.value("hotkey/togglePins", st.hkTogglePins).toString();
@@ -41,7 +43,9 @@ Settings Settings::load() {
     st.recordingEnabled = s.value("record/enabled", st.recordingEnabled).toBool();
     st.recordFps        = s.value("record/fps", st.recordFps).toInt();
     st.recordCursor     = s.value("record/cursor", st.recordCursor).toBool();
-    st.recordDir        = s.value("record/dir", defaultRecordDir()).toString();
+    st.recordDir        = s.value("record/dir", defaultRecordDir()).toString().trimmed();
+    if (st.recordDir.isEmpty())
+        st.recordDir = defaultRecordDir();
     st.hkRecord         = s.value("hotkey/record", st.hkRecord).toString();
     st.ffmpegPath       = s.value("record/ffmpeg", st.ffmpegPath).toString();
     st.hkSnipEnabled = s.value("hotkey/snipEnabled", st.hkSnipEnabled).toBool();

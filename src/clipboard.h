@@ -37,7 +37,7 @@ public:
 
     void openWindow();
     const QList<ClipItem>& items() const { return m_items; }
-    void copyItem(int index);
+    bool copyItem(int index);
     void pasteItem(int index);   // 复制并自动粘贴回之前的窗口
     void togglePinned(int index);
     void removeItem(int index);
@@ -67,7 +67,7 @@ private:
     void save();
     QString storeDir() const;
     void scheduleSave();
-    void enforceLimit();
+    bool enforceLimit();
     void deleteImageFile(const ClipItem& it);
 
     QList<ClipItem> m_items;

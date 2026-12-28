@@ -100,6 +100,12 @@ QPoint OverlayView::toGlobal(const QPoint& local) const {
     return local + m_session->screenRect(m_screen).topLeft();
 }
 
+bool OverlayView::toolbarShown() const {
+    return m_active && m_session && m_session->mode() == CaptureSession::Snip
+           && m_session->hasSelection() && !m_session->hasResult()
+           && !m_session->processing();
+}
+
 QRect OverlayView::toolbarRect(bool tools) const {
     return toolbarRectFor(m_session->selection(), tools);
 }
@@ -138,7 +144,8 @@ void OverlayView::updateCursorAt(const QPoint& g) {
         return;
     }
     if (m_session->hasSelection()) {
-        if (toolbarRect(true).contains(g) || toolbarRect(false).contains(g)) {
+        if (toolbarShown()
+            && (toolbarRect(true).contains(g) || toolbarRect(false).contains(g))) {
             setCursor(Qt::ArrowCursor);
             return;
         }
@@ -175,8 +182,14 @@ void OverlayView::updateCursorAt(const QPoint& g) {
 }
 
 void OverlayView::updateHover(const QPoint& local) {
-    if (!m_session || !m_session->hasSelection())
+    if (!toolbarShown()) {
+        if (m_hoverToolIdx == -1 && m_hoverActionIdx == -1)
+            return;
+        m_hoverToolIdx = -1;
+        m_hoverActionIdx = -1;
+        update();
         return;
+    }
     const int t = toolbarHit(local, true);
     const int a = toolbarHit(local, false);
     if (t == m_hoverToolIdx && a == m_hoverActionIdx)
@@ -194,26 +207,43 @@ QRect OverlayView::toolbarRectFor(const QRect& sel, bool tools) const {
     const int n = tools ? kToolNames.size() : kActionNames.size();
     const int w = n * (bw + gap) + gap;
     const int h = bh + gap * 2;
-    int x = sel.right() - w + 1;
-    int y;
-    if (tools) {
-        y = sel.top() - h - gap;
+    auto place = [&](int width, int y) {
+        int x = sel.right() - width + 1;
+        if (x + width - 1 > scr.right())
+            x = scr.right() - width + 1;
+        if (x < scr.left())
+            x = scr.left();
         if (y < scr.top())
-            y = sel.top() + gap;
-    } else {
-        y = sel.bottom() + gap;
-        if (y + h > scr.bottom())
-            y = sel.bottom() - h - gap;
+            y = scr.top();
+        if (y + h - 1 > scr.bottom())
+            y = scr.bottom() - h + 1;
+        return QRect(x, y, width, h);
+    };
+    if (tools) {
+        // 优先放在选区上方；上方放不下时改放到选区下方；都不行才贴进选区内。
+        int y = sel.top() - h - gap;
+        if (y < scr.top()) {
+            y = sel.bottom() + gap;
+            if (y + h - 1 > scr.bottom())
+                y = sel.top() + gap;
+        }
+        return place(w, y);
     }
-    if (x < scr.left())
-        x = scr.left();
-    if (x + w > scr.right())
-        x = scr.right() - w;
-    if (y < scr.top())
-        y = scr.top();
-    if (y + h > scr.bottom())
-        y = scr.bottom() - h;
-    return QRect(x, y, w, h);
+    // 操作栏默认放在选区下方；和工具条冲突时紧贴着它排成两行，
+    // 尽量不盖住选区内容（靠屏幕顶部/底部时尤其明显）。
+    const QRect tool = toolbarRectFor(sel, true);
+    const bool toolAbove = tool.bottom() < sel.top();
+    const bool toolBelow = tool.top() > sel.bottom();
+    int y = toolBelow ? tool.bottom() + 1 + gap : sel.bottom() + gap;
+    if (y + h - 1 > scr.bottom()) {
+        if (toolAbove) {
+            const int stacked = tool.top() - gap - h;
+            y = stacked >= scr.top() ? stacked : sel.bottom() - h - gap;
+        } else {
+            y = sel.bottom() - h - gap;
+        }
+    }
+    return place(w, y);
 }
 
 int OverlayView::toolbarHit(const QPoint& local, bool tools) const {
@@ -244,6 +274,8 @@ void OverlayView::toolbarClick(int idx, bool tools) {
         }
         return;
     }
+    if (idx <= 7 && m_session->editingText())
+        m_session->commitEditingText();
     switch (idx) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6:
         m_session->setPicker(false);
@@ -525,13 +557,14 @@ void OverlayView::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton)
         return;
 
-    const int tIdx = toolbarHit(e->position().toPoint(), true);
+    const bool bars = toolbarShown();
+    const int tIdx = bars ? toolbarHit(e->position().toPoint(), true) : -1;
     if (tIdx >= 0) {
         m_pressedToolIdx = tIdx;
         update(toolbarRect(true).translated(-m_session->screenRect(m_screen).topLeft()));
         return;
     }
-    const int aIdx = toolbarHit(e->position().toPoint(), false);
+    const int aIdx = bars ? toolbarHit(e->position().toPoint(), false) : -1;
     if (aIdx >= 0) {
         m_pressedActionIdx = aIdx;
         update(toolbarRect(false).translated(-m_session->screenRect(m_screen).topLeft()));
@@ -544,6 +577,11 @@ void OverlayView::mousePressEvent(QMouseEvent* e) {
     }
     if (m_session->hasResult())
         return;
+
+    // 正在输入文字时点到画布：先提交文字，然后这一次点击照常生效，
+    // 不必再点第二下才能开始画下一笔/拖手柄。
+    if (m_session->editingText())
+        m_session->commitEditingText();
 
     const int h = m_session->handleAt(g);
     if (h == CaptureSession::Check) {
@@ -561,8 +599,8 @@ void OverlayView::mousePressEvent(QMouseEvent* e) {
     }
     if (h != CaptureSession::NoHandle) {
         m_handle = h;
+        m_session->beginAnnotationResize(h);
         m_resizing = true;
-        m_session->resizeSelected(h, g);
         return;
     }
     // 选区边框手柄：整体缩放选区
@@ -574,10 +612,6 @@ void OverlayView::mousePressEvent(QMouseEvent* e) {
             m_selHandle = sh;
             return;
         }
-    }
-    if (m_session->editingText()) {
-        m_session->commitEditingText();
-        return;
     }
     if (!m_session->hasSelection()) {
         m_session->beginSelection(g);

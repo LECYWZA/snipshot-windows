@@ -14,7 +14,8 @@ public:
     QString lastFile() const { return m_lastFile; }
 
     bool start();
-    void stop();
+    bool stop();                    // 请求停止；Windows 下异步收尾，不阻塞界面
+    void stopAndWait(int timeoutMs = 10000);   // 退出程序时等待文件写完
 
 signals:
     void started(const QString& file);
@@ -28,4 +29,5 @@ private:
     QString m_lastFile;
     class QProcess* m_proc = nullptr;
     bool m_stopping = false;
+    bool m_forcedStop = false;
 };

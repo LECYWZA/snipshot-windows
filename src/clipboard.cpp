@@ -68,6 +68,7 @@ static void forceForeground(QWidget* w) {
 #include <QFileSystemWatcher>
 #include <QJsonParseError>
 #include <QMimeData>
+#include <QHash>
 
 // ---------------- 历史窗口 ----------------
 
@@ -106,11 +107,20 @@ public:
 
         QString title;
         if (c.kind == ClipItem::Image) {
-            const QPixmap pm(c.imagePath);
-            if (!pm.isNull()) {
-                const QPixmap s = pm.scaled(72, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            auto it = m_thumbs.find(c.imagePath);
+            if (it == m_thumbs.end()) {
+                Thumb t;
+                const QPixmap full(c.imagePath);
+                if (!full.isNull()) {
+                    t.original = full.size();
+                    t.scaled = full.scaled(72, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                }
+                it = m_thumbs.insert(c.imagePath, t);
+            }
+            const QPixmap& s = it.value().scaled;
+            if (!s.isNull()) {
                 p->drawPixmap(thumb.center() - QPoint(s.width() / 2, s.height() / 2), s);
-                title = QStringLiteral("图片  %1×%2").arg(pm.width()).arg(pm.height());
+                title = QStringLiteral("图片  %1×%2").arg(it.value().original.width()).arg(it.value().original.height());
             } else {
                 title = QStringLiteral("图片（文件缺失）");
             }
@@ -143,6 +153,12 @@ public:
     }
 
 private:
+    struct Thumb {
+        QPixmap scaled;
+        QSize original;
+    };
+    // 列表滚动/悬停会频繁重绘；缩略图只解码一次，避免每次都把整张高分屏图片读出来缩放。
+    mutable QHash<QString, Thumb> m_thumbs;
     ClipboardManager* m_mgr = nullptr;
 };
 
@@ -373,28 +389,55 @@ private:
         if (idx < 0 || idx >= items.size())
             return;
         const ClipItem& c = items[idx];
+        // 菜单/编辑对话框会开启嵌套事件循环，期间新复制的条目会插到前面导致下标整体变化。
+        // 因此回调里按内容哈希重新定位，而不是直接使用打开菜单时的旧下标。
+        const QString hash = c.hash;
+        const bool isText = c.kind == ClipItem::Text;
+        const QString text = c.text;
+        const QString imagePath = c.imagePath;
+        const bool pinned = c.pinned;
+        auto indexNow = [this, hash]() {
+            const auto& all = m_mgr->items();
+            for (int i = 0; i < all.size(); ++i)
+                if (all[i].hash == hash)
+                    return i;
+            return -1;
+        };
         QMenu menu(this);
-        menu.addAction(QStringLiteral("复制"), this, [this]() { doCopy(); });
-        if (c.kind == ClipItem::Text) {
-            menu.addAction(QStringLiteral("编辑文字…"), this, [this, idx]() {
-                const auto& all = m_mgr->items();
-                if (idx < 0 || idx >= all.size())
-                    return;
+        menu.addAction(QStringLiteral("复制"), this, [this, indexNow]() {
+            const int i = indexNow();
+            if (i < 0)
+                return;
+            if (m_mgr->copyItem(i))
+                close();
+        });
+        if (isText) {
+            menu.addAction(QStringLiteral("编辑文字…"), this, [this, indexNow, text]() {
                 bool ok = false;
-                const QString text = QInputDialog::getMultiLineText(
-                    this, QStringLiteral("编辑文字"), QStringLiteral("内容："),
-                    all[idx].text, &ok);
-                if (ok && !text.trimmed().isEmpty())
-                    m_mgr->updateText(idx, text);
+                const QString edited = QInputDialog::getMultiLineText(
+                    this, QStringLiteral("编辑文字"), QStringLiteral("内容："), text, &ok);
+                if (!ok || edited.trimmed().isEmpty())
+                    return;
+                const int i = indexNow();
+                if (i >= 0)
+                    m_mgr->updateText(i, edited);
             });
         } else {
             menu.addAction(QStringLiteral("查看大图…"), this,
-                           [this, path = c.imagePath]() { previewImage(path); });
+                           [this, imagePath]() { previewImage(imagePath); });
         }
-        menu.addAction(c.pinned ? QStringLiteral("取消固定") : QStringLiteral("固定"), this,
-                       [this, idx]() { m_mgr->togglePinned(idx); });
+        menu.addAction(pinned ? QStringLiteral("取消固定") : QStringLiteral("固定"), this,
+                       [this, indexNow]() {
+                           const int i = indexNow();
+                           if (i >= 0)
+                               m_mgr->togglePinned(i);
+                       });
         menu.addSeparator();
-        menu.addAction(QStringLiteral("删除"), this, [this, idx]() { m_mgr->removeItem(idx); });
+        menu.addAction(QStringLiteral("删除"), this, [this, indexNow]() {
+            const int i = indexNow();
+            if (i >= 0)
+                m_mgr->removeItem(i);
+        });
         menu.exec(m_list->viewport()->mapToGlobal(pos));
     }
 
@@ -411,8 +454,8 @@ private:
         auto* it = m_list->currentItem();
         if (!it)
             return;
-        m_mgr->copyItem(it->data(Qt::UserRole).toInt());
-        close();
+        if (m_mgr->copyItem(it->data(Qt::UserRole).toInt()))
+            close();
     }
 
     void doPaste() {
@@ -503,8 +546,10 @@ void ClipboardManager::reloadSettings() {
     } else {
         startWatchers();
     }
-    enforceLimit();
+    if (enforceLimit())
+        save();
     emit changed();
+    refreshWindow();
 }
 
 void ClipboardManager::startWatchers() {
@@ -717,8 +762,12 @@ void ClipboardManager::addText(const QString& text, bool pinned) {
         return;
     const QByteArray hash = QCryptographicHash::hash(t.toUtf8(), QCryptographicHash::Sha256).toHex();
     const QString h = QString::fromLatin1(hash);
-    if (m_hidden.contains(h))
+    qInfo() << "剪贴板捕获文本" << h.left(12) << "长度" << t.size() << "同步" << m_syncing;
+    // m_hidden 只用于 Linux 扩展同步时抑制“已从历史删除、但 registry 里还在”的旧条目复活。
+    // 用户实时复制/粘贴到同一内容时必须重新记录，不能把该哈希永久当成墓碑。
+    if (m_syncing && m_hidden.contains(h))
         return;
+    m_hidden.remove(h);
     for (int i = 0; i < m_items.size(); ++i) {
         if (m_items[i].hash == h) {
             if (m_syncing)
@@ -757,8 +806,10 @@ void ClipboardManager::addImage(const QImage& img, bool pinFlag) {
     img.save(&buf, "PNG");
     const QString h = QString::fromLatin1(
         QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-    if (m_hidden.contains(h))
+    qInfo() << "剪贴板捕获图片" << h.left(12) << img.size() << "同步" << m_syncing;
+    if (m_syncing && m_hidden.contains(h))
         return;
+    m_hidden.remove(h);
     for (int i = 0; i < m_items.size(); ++i) {
         if (m_items[i].hash == h) {
             if (m_syncing)
@@ -797,19 +848,26 @@ void ClipboardManager::addImage(const QImage& img, bool pinFlag) {
     refreshWindow();
 }
 
-void ClipboardManager::enforceLimit() {
+bool ClipboardManager::enforceLimit() {
     const Settings st = Settings::load();
     int max = qMax(10, st.clipboardMax);
-    int count = 0;
-    for (int i = m_items.size() - 1; i >= 0; --i) {
-        if (m_items[i].pinned)
-            continue;
-        ++count;
-        if (count > max) {
-            deleteImageFile(m_items[i]);
-            m_items.removeAt(i);
-        }
+    int unpinned = 0;
+    for (const ClipItem& it : m_items) {
+        if (!it.pinned)
+            ++unpinned;
     }
+    bool removed = false;
+    // m_items 是新→旧排列：从尾部（最旧）开始淘汰，直到未固定数量不超过上限。
+    // 原实现按从旧到新累计并删除 count>max 的项，历史满额后会先删掉刚复制的最新项。
+    for (int i = m_items.size() - 1; i >= 0 && unpinned > max; --i) {
+        if (m_items.at(i).pinned)
+            continue;
+        deleteImageFile(m_items.at(i));
+        m_items.removeAt(i);
+        --unpinned;
+        removed = true;
+    }
+    return removed;
 }
 
 void ClipboardManager::deleteImageFile(const ClipItem& it) {
@@ -850,7 +908,9 @@ void ClipboardManager::load() {
     // 旧版本没有设置 organizationName，历史存放在 %APPDATA%\SnipShot\clipboard；
     // 首次运行新版时把旧记录合并过来，避免历史“消失”。
     const QString legacy = QString::fromLocal8Bit(qgetenv("APPDATA")) + QStringLiteral("/SnipShot/clipboard");
-    if (QDir(legacy) != QDir(storeDir()) && QFileInfo::exists(legacy + "/clipboard.json")) {
+    const QString migratedMarker = storeDir() + "/.legacy-migrated";
+    if (QDir(legacy) != QDir(storeDir()) && QFileInfo::exists(legacy + "/clipboard.json")
+        && !QFileInfo::exists(migratedMarker)) {
         QFile lf(legacy + "/clipboard.json");
         if (lf.open(QIODevice::ReadOnly)) {
             const QJsonDocument ldoc = QJsonDocument::fromJson(lf.readAll());
@@ -868,7 +928,9 @@ void ClipboardManager::load() {
                 it.hash = o.value("hash").toString();
                 it.time = QDateTime::fromString(o.value("time").toString(), Qt::ISODate);
                 it.pinned = o.value("pinned").toBool();
-                if (!it.hash.isEmpty() && have.contains(it.hash))
+                // 已在本机历史里的、以及用户明确删除过（hidden）的旧条目都不再合并；
+                // 否则删掉的旧版记录会在下次启动时“复活”。
+                if (!it.hash.isEmpty() && (have.contains(it.hash) || m_hidden.contains(it.hash)))
                     continue;
                 if (it.kind == ClipItem::Image) {
                     if (!QFile::exists(it.imagePath))
@@ -887,9 +949,15 @@ void ClipboardManager::load() {
                 qInfo() << "剪贴板：已合并旧版历史" << legacy;
                 save();
             }
+            QFile marker(migratedMarker);
+            if (marker.open(QIODevice::WriteOnly)) {
+                marker.write("1");
+                marker.close();
+            }
         }
     }
-    enforceLimit();
+    if (enforceLimit())
+        save();
 }
 
 void ClipboardManager::save() {
@@ -931,12 +999,20 @@ void ClipboardManager::scheduleSave() {
 void ClipboardManager::openWindow() {
     if (!m_running)
         start();
+#ifdef Q_OS_WIN
+    // 每次激活都记住当前真正的目标窗口：历史窗一直开着时用户切到别的程序，
+    // 再次按热键/点托盘后回车，应粘贴回新窗口而不是很久以前打开的旧窗口。
+    const HWND fgNow = GetForegroundWindow();
+    if (m_window) {
+        const HWND self = reinterpret_cast<HWND>(m_window->winId());
+        if (fgNow && fgNow != self)
+            m_prevHwnd = quintptr(fgNow);
+    } else {
+        m_prevHwnd = quintptr(fgNow);
+    }
+#endif
     if (m_window) {
         m_window->refresh();
-#ifdef Q_OS_WIN
-        if (!m_window->isVisible())
-            m_prevHwnd = quintptr(GetForegroundWindow());
-#endif
         m_window->show();
         m_window->raise();
         m_window->activateWindow();
@@ -945,9 +1021,6 @@ void ClipboardManager::openWindow() {
 #endif
         return;
     }
-#ifdef Q_OS_WIN
-    m_prevHwnd = quintptr(GetForegroundWindow());
-#endif
     m_window = new ClipboardWindow(this);
     m_window->show();
     m_window->raise();
@@ -962,30 +1035,40 @@ void ClipboardManager::refreshWindow() {
         m_window->refresh();
 }
 
-void ClipboardManager::copyItem(int index) {
+bool ClipboardManager::copyItem(int index) {
     if (index < 0 || index >= m_items.size())
-        return;
+        return false;
     const ClipItem& it = m_items[index];
     if (it.kind == ClipItem::Text) {
         QApplication::clipboard()->setText(it.text);
     } else {
         const QImage img(it.imagePath);
-        if (!img.isNull())
-            QApplication::clipboard()->setImage(img);
+        if (img.isNull())
+            return false;
+        QApplication::clipboard()->setImage(img);
     }
     emit changed();
+    return true;
 }
 
 void ClipboardManager::pasteItem(int index) {
     if (index < 0 || index >= m_items.size())
         return;
-    copyItem(index);
+    if (!copyItem(index)) {
+        emit error(QStringLiteral("该图片缓存文件已丢失或损坏，无法复制"));
+        return;
+    }
     if (m_window)
         m_window->hide();
 #ifdef Q_OS_WIN
     if (m_prevHwnd) {
-        SetForegroundWindow(HWND(m_prevHwnd));
-        QTimer::singleShot(120, []() {
+        const HWND target = HWND(m_prevHwnd);
+        if (IsWindow(target))
+            SetForegroundWindow(target);
+        QTimer::singleShot(120, [target]() {
+            // 目标窗口已关闭或被别的窗口抢走焦点时不要盲发 Ctrl+V，否则会贴错窗口。
+            if (!IsWindow(target) || GetForegroundWindow() != target)
+                return;
             keybd_event(VK_CONTROL, 0, 0, 0);
             keybd_event('V', 0, 0, 0);
             keybd_event('V', 0, KEYEVENTF_KEYUP, 0);
@@ -1001,6 +1084,7 @@ void ClipboardManager::togglePinned(int index) {
     if (index < 0 || index >= m_items.size())
         return;
     m_items[index].pinned = !m_items[index].pinned;
+    enforceLimit();
     save();
     emit changed();
     refreshWindow();
@@ -1024,10 +1108,23 @@ void ClipboardManager::updateText(int index, const QString& text) {
         return;
     if (text.trimmed().isEmpty())
         return;
-    m_items[index].text = text;
-    m_items[index].hash = QString::fromLatin1(
+    const QString newHash = QString::fromLatin1(
         QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256).toHex());
-    m_items[index].time = QDateTime::currentDateTime();
+    ClipItem edited = m_items.takeAt(index);
+    edited.text = text;
+    edited.hash = newHash;
+    edited.time = QDateTime::currentDateTime();
+    m_hidden.remove(newHash);
+    // 编辑后可能和已有条目内容相同：合并固定状态并去掉重复项，再把更新项置顶。
+    for (int i = m_items.size() - 1; i >= 0; --i) {
+        if (m_items.at(i).hash == newHash) {
+            edited.pinned = edited.pinned || m_items.at(i).pinned;
+            deleteImageFile(m_items.at(i));
+            m_items.removeAt(i);
+        }
+    }
+    m_items.prepend(edited);
+    enforceLimit();
     save();
     emit changed();
     refreshWindow();

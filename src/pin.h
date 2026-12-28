@@ -105,7 +105,7 @@ private:
     void setToolbarVisible(bool on);
     void setTextPanelVisible(bool on);
     void refreshTextPanel();
-    void copyPrimaryText();
+    bool copyPrimaryText();
     void updateCanvas();
     QImage composeImage() const;
     QSize imageSize() const;
@@ -132,7 +132,11 @@ private:
     class QWidget* m_panel = nullptr;
     class QTextEdit* m_textEdit = nullptr;
     class QLabel* m_canvas = nullptr;
+    class QPushButton* m_panelBtn = nullptr;
     bool m_panelVisible = false;
+    bool m_panelEdited = false;
+    bool m_refreshingPanel = false;
+    int m_translateGen = 0;
     static constexpr int kBarHeight = 30;
     static constexpr int kPanelWidth = 360;
 };

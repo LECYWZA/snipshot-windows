@@ -124,6 +124,7 @@ bool parseKey(const QString& raw, UINT* vk) {
     if (up == "ESC" || up == "ESCAPE") { *vk = VK_ESCAPE; return true; }
     if (up == "ENTER" || up == "RETURN") { *vk = VK_RETURN; return true; }
     if (up == "BACKSPACE" || up == "BACK") { *vk = VK_BACK; return true; }
+    if (up == "PLUS" || up == "ADD") { *vk = VK_OEM_PLUS; return true; }
     if (up == "LEFT" || up == "RIGHT" || up == "UP" || up == "DOWN") {
         if (up == "LEFT") *vk = VK_LEFT;
         else if (up == "RIGHT") *vk = VK_RIGHT;

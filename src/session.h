@@ -108,6 +108,7 @@ public:
     void commitEditingText();
     void cancelEditingText();
     void moveSelected(const QPoint& global, const QPoint& delta);
+    void beginAnnotationResize(int handle);
     void resizeSelected(int handle, const QPoint& global);
     void beginRotate(const QPoint& global);
     void updateRotate(const QPoint& global);
@@ -175,6 +176,9 @@ private:
     int m_editing = -1;
     bool m_drawing = false;
     int m_resizeHandle = NoHandle;
+    QRectF m_resizeOrig;
+    QPointF m_resizeOrigA;
+    QPointF m_resizeOrigB;
     QPoint m_lastDrag;
     qreal m_rotateStartAngle = 0;
     qreal m_rotateStartValue = 0;
@@ -193,6 +197,7 @@ private:
     bool m_selMoving = false;
     bool m_selResizing = false;
     int m_selHandle = NoHandle;
+    QRect m_selResizeOrig;
     QPoint m_selLast;
 
     mutable QImage m_display;

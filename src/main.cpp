@@ -11,6 +11,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
+#include <QSharedPointer>
 #include <QTimer>
 #include <QScreen>
 #include <QGuiApplication>
@@ -112,6 +113,7 @@ private:
     CaptureSession* m_session = nullptr;
     QList<QPointer<OverlayView>> m_views;
     QPointer<OverlayView> m_activeView;
+    QPointer<SettingsDialog> m_settingsDlg;
     QImage m_lastF1;
     QRect m_lastF1Rect;
     bool m_capturing = false;
@@ -633,8 +635,15 @@ void App::togglePins() {
 }
 
 void App::settings() {
+    if (m_settingsDlg) {
+        m_settingsDlg->show();
+        m_settingsDlg->raise();
+        m_settingsDlg->activateWindow();
+        return;
+    }
     // 非模态：设置开着时仍然可以截图/用剪贴板，避免“整个软件像卡死”
     auto* dlg = new SettingsDialog(nullptr);
+    m_settingsDlg = dlg;
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setWindowFlag(Qt::WindowStaysOnTopHint, true);
     QScreen* s = QGuiApplication::screenAt(QCursor::pos());
@@ -658,6 +667,15 @@ void App::settings() {
         }
 #endif
     });
+    connect(dlg, &QDialog::rejected, this, [this]() {
+        // “重新注册快捷键”只临时试装当前界面值；取消后恢复已保存的配置。
+#ifdef Q_OS_WIN
+        QStringList ignored;
+        Hotkeys::reinstallWindows(Settings::load(), &ignored);
+#else
+        Hotkeys::installGnome(Settings::load());
+#endif
+    });
     dlg->show();
     dlg->raise();
     dlg->activateWindow();
@@ -671,6 +689,11 @@ void App::showClipboard() {
 void App::toggleRecording() {
     if (!m_recorder)
         return;
+    // 先看是否正在录：录屏过程中即使关掉“启用录屏”，也必须还能正常停止当前这次录制。
+    if (m_recorder->isRecording()) {
+        m_recorder->stop();
+        return;
+    }
     if (!Settings::load().recordingEnabled) {
         if (m_tray)
             m_tray->showMessage(QStringLiteral("SnipShot 录屏"),
@@ -678,15 +701,12 @@ void App::toggleRecording() {
                                 QSystemTrayIcon::Information, 2500);
         return;
     }
-    if (m_recorder->isRecording())
-        m_recorder->stop();
-    else
-        m_recorder->start();
+    m_recorder->start();
 }
 
 void App::shutdown() {
     if (m_recorder && m_recorder->isRecording())
-        m_recorder->stop();
+        m_recorder->stopAndWait();
     if (m_clipboard)
         m_clipboard->stop();
 }
@@ -695,7 +715,7 @@ void App::saveImage(const QImage& img) {
     Settings st = Settings::load();
     QDir().mkpath(st.saveDir);
     const QString fn = st.saveDir + "/Snip_" +
-                       QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png";
+                       QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + ".png";
     if (img.save(fn)) {
         qInfo() << "已保存:" << fn;
         if (m_tray)
@@ -792,15 +812,28 @@ int main(int argc, char** argv) {
 
     QObject::connect(&server, &QLocalServer::newConnection, a, [&server, a]() {
         while (QLocalSocket* s = server.nextPendingConnection()) {
-            QObject::connect(s, &QLocalSocket::readyRead, a, [a, s]() {
-                const QByteArray data = s->readAll();
-                for (const QByteArray& line : data.split('\n')) {
-                    const QString cmd = QString::fromUtf8(line).trimmed();
+            // 本机命令可能被拆成多个 readyRead 片段，必须按连接缓存到换行再解析。
+            auto buffer = QSharedPointer<QByteArray>::create();
+            auto process = [a, buffer]() {
+                int nl = -1;
+                while ((nl = buffer->indexOf('\n')) >= 0) {
+                    const QString cmd = QString::fromUtf8(buffer->left(nl)).trimmed();
+                    buffer->remove(0, nl + 1);
                     if (!cmd.isEmpty())
                         a->handleCommand(cmd);
                 }
+            };
+            QObject::connect(s, &QLocalSocket::readyRead, a, [s, buffer, process]() {
+                buffer->append(s->readAll());
+                process();
             });
-            QObject::connect(s, &QLocalSocket::disconnected, s, &QLocalSocket::deleteLater);
+            QObject::connect(s, &QLocalSocket::disconnected, a, [s, buffer, process]() {
+                if (!buffer->isEmpty()) {
+                    buffer->append('\n');
+                    process();
+                }
+                s->deleteLater();
+            });
         }
     });
 

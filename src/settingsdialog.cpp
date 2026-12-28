@@ -18,6 +18,8 @@
 #include <QMouseEvent>
 #include <QToolTip>
 #include <QStringList>
+#include <QDir>
+#include <QFileInfo>
 
 HotkeyEdit::HotkeyEdit(QWidget* parent) : QLineEdit(parent) {
     setReadOnly(true);
@@ -43,6 +45,13 @@ void HotkeyEdit::focusInEvent(QFocusEvent* e) {
     QLineEdit::focusInEvent(e);
     if (!m_capturing)
         startCapture();
+}
+
+void HotkeyEdit::focusOutEvent(QFocusEvent* e) {
+    QLineEdit::focusOutEvent(e);
+    // 点到别的输入框时把“请按下快捷键…”恢复成原绑定，避免多个框同时停在录入提示。
+    if (m_capturing)
+        stopCapture(true);
 }
 
 void HotkeyEdit::mousePressEvent(QMouseEvent* e) {
@@ -89,6 +98,7 @@ QString HotkeyEdit::keyName(int key, const QString& text) {
     case Qt::Key_Period: return QStringLiteral(".");
     case Qt::Key_Slash: return QStringLiteral("/");
     case Qt::Key_QuoteLeft: return QStringLiteral("`");
+    case Qt::Key_Plus: return QStringLiteral("Plus");
     default: break;
     }
     if (!text.isEmpty() && text.at(0).isPrint())
@@ -102,11 +112,13 @@ void HotkeyEdit::keyPressEvent(QKeyEvent* e) {
         return;
     }
     const int key = e->key();
-    if (key == Qt::Key_Escape) {
+    const Qt::KeyboardModifiers m = e->modifiers();
+    if (key == Qt::Key_Escape && m == Qt::NoModifier) {
         stopCapture(true);
         return;
     }
-    if (key == Qt::Key_Backspace || key == Qt::Key_Delete) {
+    if ((key == Qt::Key_Backspace || key == Qt::Key_Delete) &&
+        (m & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier)) == 0) {
         m_binding.clear();
         m_capturing = false;
         setText(QStringLiteral("未设置"));
@@ -123,7 +135,6 @@ void HotkeyEdit::keyPressEvent(QKeyEvent* e) {
         return;
 
     QStringList mods;
-    const Qt::KeyboardModifiers m = e->modifiers();
     if (m & Qt::ControlModifier)
         mods << QStringLiteral("Ctrl");
     if (m & Qt::AltModifier)
@@ -195,7 +206,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     apiForm->addRow(QStringLiteral("贴图:"), m_pinBorder);
 #ifdef Q_OS_WIN
     m_autoStart = new QCheckBox(QStringLiteral("开机自动启动（当前用户）"));
-    m_autoStart->setChecked(st.autoStart);
+    m_autoStart->setChecked(st.autoStart && Settings::autoStartPresent());
     apiForm->addRow(QStringLiteral("启动:"), m_autoStart);
 #endif
     tabs->addTab(apiPage, QStringLiteral("API / 保存"));
@@ -345,19 +356,40 @@ void SettingsDialog::browseRecordDir() {
 }
 
 void SettingsDialog::applyAndClose() {
+    const QString saveDir = m_dir->text().trimmed();
+    if (saveDir.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("SnipShot"), QStringLiteral("截图保存目录不能为空。"));
+        m_dir->setFocus();
+        return;
+    }
+    if (!QDir().mkpath(saveDir) || !QFileInfo(saveDir).isDir()) {
+        QMessageBox::warning(this, QStringLiteral("SnipShot"),
+                             QStringLiteral("截图保存目录无法创建或不可用：") + saveDir);
+        m_dir->setFocus();
+        return;
+    }
     persist();
 #ifdef Q_OS_WIN
     if (m_autoStart) {
+        const bool want = m_autoStart->isChecked();
         QString err;
-        if (!Settings::applyAutoStart(m_autoStart->isChecked(), &err) && m_autoStart->isChecked())
+        if (!Settings::applyAutoStart(want, &err)) {
+            // 以磁盘上的实际结果为准，避免“已勾选但不会自启 / 已取消却仍自启”。
+            const bool actual = Settings::autoStartPresent();
+            Settings st = Settings::load();
+            st.autoStart = actual;
+            st.save();
+            m_autoStart->setChecked(actual);
             QMessageBox::warning(this, QStringLiteral("SnipShot"),
-                                 QStringLiteral("创建开机启动快捷方式失败：") + err);
+                                 (want ? QStringLiteral("创建开机启动快捷方式失败：")
+                                       : QStringLiteral("取消开机启动失败：")) + err);
+        }
     }
 #endif
     accept();
 }
 
-void SettingsDialog::persist() {
+Settings SettingsDialog::collect() const {
     Settings st = Settings::load();
     st.apiBase = m_base->text().trimmed();
     st.apiKey = m_key->text().trimmed();
@@ -390,6 +422,11 @@ void SettingsDialog::persist() {
     if (m_autoStart)
         st.autoStart = m_autoStart->isChecked();
 #endif
+    return st;
+}
+
+void SettingsDialog::persist() {
+    Settings st = collect();
     st.save();
 }
 
@@ -417,8 +454,9 @@ void SettingsDialog::checkHotkey(HotkeyEdit* edit, const QString& text) {
 }
 
 void SettingsDialog::registerHotkeys() {
-    persist();
-    Settings st = Settings::load();
+    // 只按当前界面上的热键立即试注册，不提前把其它设置落盘；
+    // 点“确定”才保存，点“取消”由主窗口恢复原热键。
+    Settings st = collect();
 #ifdef Q_OS_WIN
     QStringList problems;
     const bool ok = Hotkeys::reinstallWindows(st, &problems);

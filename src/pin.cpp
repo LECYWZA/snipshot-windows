@@ -31,6 +31,7 @@
 #include <QFontMetricsF>
 #include <QTimer>
 #include <QComboBox>
+#include <QSignalBlocker>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -56,7 +57,7 @@ static QString saveDefault(const QImage& img) {
     Settings st = Settings::load();
     QDir().mkpath(st.saveDir);
     const QString fn = st.saveDir + "/Snip_" +
-                       QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png";
+                       QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + ".png";
     return img.save(fn) ? fn : QString();
 }
 
@@ -64,6 +65,7 @@ static QString saveDefault(const QImage& img) {
 static void showAiResult(const QString& title, const QImage& img, const QString& mode, const QRect& at) {
     auto* ai = new Ai;
     auto* win = new QWidget;
+    PinManager::instance()->registerPin(win);
     win->setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     win->setAttribute(Qt::WA_DeleteOnClose);
     win->setWindowTitle(title);
@@ -275,20 +277,20 @@ void PinWindow::contextMenuEvent(QContextMenuEvent* e) {
     });
     menu.addAction(QStringLiteral("绘制…"), this, [this]() {
         auto* ov = new Overlay(m_img, QRect(pos(), size()), true);
-        QObject::connect(ov, &Overlay::saveRequested, this, [](const QImage& im, const QRect&) {
+        QObject::connect(ov, &Overlay::saveRequested, ov, [](const QImage& im, const QRect&) {
             saveDefault(im);
         });
-        QObject::connect(ov, &Overlay::copyRequested, this, [](const QImage& im, const QRect&) {
+        QObject::connect(ov, &Overlay::copyRequested, ov, [](const QImage& im, const QRect&) {
             QApplication::clipboard()->setImage(im);
         });
-        QObject::connect(ov, &Overlay::pinRequested, this, [](const QImage& im, const QRect& r) {
+        QObject::connect(ov, &Overlay::pinRequested, ov, [](const QImage& im, const QRect& r) {
             PinManager::instance()->addPin(im, r.topLeft());
         });
-        QObject::connect(ov, &Overlay::translateRequested, this, [ov](const QImage& im, const QRect& r) {
+        QObject::connect(ov, &Overlay::translateRequested, ov, [ov](const QImage& im, const QRect& r) {
             showAiResult(QStringLiteral("翻译"), im, "translate", r);
             ov->close();
         });
-        QObject::connect(ov, &Overlay::ocrRequested, this, [ov](const QImage& im, const QRect& r) {
+        QObject::connect(ov, &Overlay::ocrRequested, ov, [ov](const QImage& im, const QRect& r) {
             showAiResult(QStringLiteral("文字提取"), im, "ocr", r);
             ov->close();
         });
@@ -515,6 +517,27 @@ void TextPinWindow::contextMenuEvent(QContextMenuEvent* e) {
 
 static QColor backgroundColor(const QImage& img, const QRect& box);
 
+// 状态/错误徽标：按文字长度自适应宽度并超出时省略，完整内容在贴图 tooltip 中。
+static void drawStatusBadge(QPainter& p, const QRect& bounds, const QString& message) {
+    QFont f(QStringLiteral("Microsoft YaHei"));
+    f.setPixelSize(12);
+    const QFontMetrics fm(f);
+    const int maxW = qMax(60, bounds.width() - 12);
+    const int wantW = fm.horizontalAdvance(message) + 24;
+    const int w = qMin(maxW, qMax(100, wantW));
+    const QRect badge(bounds.left() + 6, bounds.top() + 6, w, 22);
+    p.save();
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 200));
+    p.drawRoundedRect(badge, 11, 11);
+    p.setFont(f);
+    p.setPen(Qt::white);
+    const QRect textRect = badge.adjusted(9, 0, -9, 0);
+    p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
+               fm.elidedText(message, Qt::ElideRight, textRect.width()));
+    p.restore();
+}
+
 TranslatePinWindow::TranslatePinWindow(const QImage& img, const QRect& logicalRect, bool translateMode,
                                        QWidget* parent)
     : QWidget(parent), m_img(img), m_translateMode(translateMode) {
@@ -577,14 +600,14 @@ TranslatePinWindow::TranslatePinWindow(const QImage& img, const QRect& logicalRe
         m_lang->setCurrentIndex(defaultLang);
     m_target = m_lang->currentData().toString();
     auto* copyBtn = new QPushButton(QStringLiteral("复制"));
-    auto* panelBtn = new QPushButton(QStringLiteral("文本"));
-    panelBtn->setCheckable(true);
+    m_panelBtn = new QPushButton(QStringLiteral("文本"));
+    m_panelBtn->setCheckable(true);
     auto* closeBtn = new QPushButton(QStringLiteral("×"));
     closeBtn->setFixedWidth(24);
     bl->addWidget(m_toggle);
     bl->addWidget(m_lang);
     bl->addWidget(copyBtn);
-    bl->addWidget(panelBtn);
+    bl->addWidget(m_panelBtn);
     bl->addStretch();
     bl->addWidget(closeBtn);
     m_bar->show();
@@ -619,8 +642,12 @@ TranslatePinWindow::TranslatePinWindow(const QImage& img, const QRect& logicalRe
         startTranslate(m_target);
     });
     connect(copyBtn, &QPushButton::clicked, this, [this]() { copyPrimaryText(); });
-    connect(panelBtn, &QPushButton::toggled, this, [this](bool on) { setTextPanelVisible(on); });
+    connect(m_panelBtn, &QPushButton::toggled, this, [this](bool on) { setTextPanelVisible(on); });
     connect(closeBtn, &QPushButton::clicked, this, &QWidget::close);
+    connect(m_textEdit, &QTextEdit::textChanged, this, [this]() {
+        if (!m_refreshingPanel)
+            m_panelEdited = true;
+    });
 
     if (!m_translateMode) {
         m_toggle->hide();
@@ -661,10 +688,14 @@ TranslatePinWindow::TranslatePinWindow(const QImage& img, const QRect& logicalRe
 void TranslatePinWindow::setSourceLines(const QList<OcrLine>& lines) {
     m_lines = lines;
     m_message.clear();
+    if (m_canvas)
+        m_canvas->setToolTip(QString());
     if (!m_translateMode) {
         m_texts.clear();
+        m_panelEdited = false;
         refreshTextPanel();
         setTextPanelVisible(true);
+        updateCanvas();
         update();
         return;
     }
@@ -674,18 +705,27 @@ void TranslatePinWindow::setSourceLines(const QList<OcrLine>& lines) {
 void TranslatePinWindow::startTranslate(const QString& target) {
     if (m_lines.isEmpty())
         return;
+    const int gen = ++m_translateGen;
     m_message = QStringLiteral("翻译中…");
+    m_texts.clear();
+    m_panelEdited = false;
+    refreshTextPanel();
+    updateCanvas();
     update();
     QStringList texts;
     for (const OcrLine& l : m_lines)
         texts << l.text;
     auto* ai = new Ai(this);
-    connect(ai, &Ai::linesDone, this, [this, ai](const QStringList& tr) {
+    connect(ai, &Ai::linesDone, this, [this, ai, gen](const QStringList& tr) {
         ai->deleteLater();
+        if (gen != m_translateGen)
+            return;   // 过期请求：用户已切换语言
         applyTranslations(m_lines, tr);
     });
-    connect(ai, &Ai::error, this, [this, ai](const QString& e) {
+    connect(ai, &Ai::error, this, [this, ai, gen](const QString& e) {
         ai->deleteLater();
+        if (gen != m_translateGen)
+            return;
         setMessage(QStringLiteral("翻译失败：") + e.left(60));
     });
     ai->translateLines(texts, target);
@@ -717,6 +757,10 @@ void TranslatePinWindow::setToolbarVisible(bool on) {
 
 void TranslatePinWindow::setTextPanelVisible(bool on) {
     m_panelVisible = on;
+    if (m_panelBtn) {
+        const QSignalBlocker blocker(m_panelBtn);
+        m_panelBtn->setChecked(on);
+    }
     updateWindowLayout();
     refreshTextPanel();
 }
@@ -724,15 +768,24 @@ void TranslatePinWindow::setTextPanelVisible(bool on) {
 void TranslatePinWindow::refreshTextPanel() {
     if (!m_textEdit)
         return;
+    if (m_panelEdited)
+        return;   // 保留用户手工修改过的文本，仅在程序产生新结果时重置
     const QString text = m_translateMode ? allTranslations() : allSources();
-    if (m_textEdit->toPlainText() != text)
+    if (m_textEdit->toPlainText() != text) {
+        m_refreshingPanel = true;
         m_textEdit->setPlainText(text);
+        m_refreshingPanel = false;
+    }
 }
 
-void TranslatePinWindow::copyPrimaryText() {
-    const QString text = m_translateMode ? allTranslations() : allSources();
-    if (!text.isEmpty())
-        QApplication::clipboard()->setText(text);
+bool TranslatePinWindow::copyPrimaryText() {
+    const QString text = (m_panelEdited && m_textEdit)
+                             ? m_textEdit->toPlainText()
+                             : (m_translateMode ? allTranslations() : allSources());
+    if (text.isEmpty())
+        return false;
+    QApplication::clipboard()->setText(text);
+    return true;
 }
 
 QSize TranslatePinWindow::imageSize() const {
@@ -755,13 +808,16 @@ void TranslatePinWindow::updateWindowLayout() {
     const int pad = m_border ? 1 : 0;   // 边框画在图片外侧，不压住像素
     const int imgW = img.width() + pad * 2;
     const int imgH = img.height() + pad * 2;
-    setFixedSize(imgW + panel, bar + imgH);
+    // 窄选区的工具按钮比图片宽：让窗口至少容纳整条工具条，按钮不能被裁掉。
+    const int minBarW = (m_showToolbar && m_bar) ? m_bar->minimumSizeHint().width() : 0;
+    const int winW = qMax(imgW + panel, minBarW);
+    setFixedSize(winW, bar + imgH);
     if (m_bar) {
-        m_bar->setGeometry(0, 0, imgW, bar);
+        m_bar->setGeometry(0, 0, winW, bar);
         m_bar->setVisible(m_showToolbar);
     }
     if (m_panel) {
-        m_panel->setGeometry(imgW, 0, panel, height());
+        m_panel->setGeometry(winW - panel, 0, panel, height());
         m_panel->setVisible(m_panelVisible);
     }
     if (m_canvas) {
@@ -772,6 +828,21 @@ void TranslatePinWindow::updateWindowLayout() {
     }
     updateCanvas();
     update();
+    // 展开右侧文本栏/滚轮放大后把窗口移回可见桌面，避免整栏跑到屏幕外。
+    if (isVisible()) {
+        const QRect desk = virtualDesktopRect();
+        QPoint p = pos();
+        if (p.x() + width() - 1 > desk.right())
+            p.setX(desk.right() - width() + 1);
+        if (p.y() + height() - 1 > desk.bottom())
+            p.setY(desk.bottom() - height() + 1);
+        if (p.x() < desk.left())
+            p.setX(desk.left());
+        if (p.y() < desk.top())
+            p.setY(desk.top());
+        if (p != pos())
+            move(p);
+    }
 }
 
 QImage TranslatePinWindow::composeImage() const {
@@ -782,18 +853,20 @@ QImage TranslatePinWindow::composeImage() const {
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     p.drawImage(QRect(QPoint(0, 0), sz), m_img);
 
-    const double d = m_img.devicePixelRatio() > 0 ? m_img.devicePixelRatio() : 1.0;
-    const double sx = double(sz.width()) / qMax(1, m_baseLogical.width());
+    // OCR 坐标基于原始 m_img 的像素；画布可能为最小尺寸做过拉伸，
+    // 必须按真实的横/纵绘制比例分别映射，不能拿逻辑宽度当缩放基准。
+    const double bx = double(sz.width()) / qMax(1, m_img.width());
+    const double by = double(sz.height()) / qMax(1, m_img.height());
 
     if (!m_showOriginal) {
         for (int i = 0; i < m_lines.size() && i < m_texts.size(); ++i) {
             const QString text = m_texts.at(i).trimmed();
             if (text.isEmpty() || text == m_lines.at(i).text.trimmed())
                 continue;
-            const QRectF r(m_lines.at(i).box.x() / d * sx,
-                           m_lines.at(i).box.y() / d * sx,
-                           m_lines.at(i).box.width() / d * sx,
-                           m_lines.at(i).box.height() / d * sx);
+            const QRectF r(m_lines.at(i).box.x() * bx,
+                           m_lines.at(i).box.y() * by,
+                           m_lines.at(i).box.width() * bx,
+                           m_lines.at(i).box.height() * by);
             if (r.width() < 2 || r.height() < 2)
                 continue;
 
@@ -822,15 +895,8 @@ QImage TranslatePinWindow::composeImage() const {
         }
     }
 
-    if (!m_message.isEmpty()) {
-        const QRect badge(6, 6, 150, 20);
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, 190));
-        p.drawRoundedRect(badge, 10, 10);
-        p.setPen(Qt::white);
-        p.setFont(QFont(QStringLiteral("Microsoft YaHei"), 9));
-        p.drawText(badge, Qt::AlignCenter, m_message);
-    }
+    if (!m_message.isEmpty())
+        drawStatusBadge(p, QRect(QPoint(0, 0), sz), m_message);
     p.end();
     return out;
 }
@@ -861,6 +927,8 @@ bool TranslatePinWindow::event(QEvent* e) {
 
 void TranslatePinWindow::setMessage(const QString& text) {
     m_message = text;
+    if (m_canvas)
+        m_canvas->setToolTip(text);
     updateCanvas();
     update();
 }
@@ -870,6 +938,9 @@ void TranslatePinWindow::applyTranslations(const QList<OcrLine>& lines,
     m_lines = lines;
     m_texts = translations;
     m_message.clear();
+    if (m_canvas)
+        m_canvas->setToolTip(QString());
+    m_panelEdited = false;
     qInfo() << "TranslatePin 应用译文: 行" << lines.size() << "译文" << translations.size()
             << (translations.isEmpty() ? QString() : translations.first().left(40));
     for (int i = 0; i < qMin(5, lines.size()); ++i)
@@ -976,8 +1047,8 @@ void TranslatePinWindow::paintEvent(QPaintEvent*) {
     p.fillRect(rect(), QColor(20, 20, 22));
     p.drawImage(imgRect, m_img);
 
-    const double d = m_img.devicePixelRatio() > 0 ? m_img.devicePixelRatio() : 1.0;
-    const double sx = double(imgRect.width()) / qMax(1, m_baseLogical.width());
+    const double bx = double(imgRect.width()) / qMax(1, m_img.width());
+    const double by = double(imgRect.height()) / qMax(1, m_img.height());
 
     for (int i = 0; i < m_lines.size() && i < m_texts.size(); ++i) {
         if (m_showOriginal)
@@ -987,10 +1058,10 @@ void TranslatePinWindow::paintEvent(QPaintEvent*) {
             continue;
         if (text == m_lines.at(i).text.trimmed())
             continue;  // 译文与原文相同，保留原始像素
-        const QRectF r(imgRect.x() + m_lines.at(i).box.x() / d * sx,
-                       imgRect.y() + m_lines.at(i).box.y() / d * sx,
-                       m_lines.at(i).box.width() / d * sx,
-                       m_lines.at(i).box.height() / d * sx);
+        const QRectF r(imgRect.x() + m_lines.at(i).box.x() * bx,
+                       imgRect.y() + m_lines.at(i).box.y() * by,
+                       m_lines.at(i).box.width() * bx,
+                       m_lines.at(i).box.height() * by);
         if (r.width() < 2 || r.height() < 2)
             continue;
 
@@ -1020,15 +1091,8 @@ void TranslatePinWindow::paintEvent(QPaintEvent*) {
         p.drawText(r.adjusted(1, 0, -1, 0), Qt::AlignLeft | Qt::AlignVCenter, shown);
     }
 
-    if (!m_message.isEmpty()) {
-        const QRect badge(imgRect.x() + 6, imgRect.y() + 6, 150, 20);
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, 190));
-        p.drawRoundedRect(badge, 10, 10);
-        p.setPen(Qt::white);
-        p.setFont(QFont(QStringLiteral("Microsoft YaHei"), 9));
-        p.drawText(badge, Qt::AlignCenter, m_message);
-    }
+    if (!m_message.isEmpty())
+        drawStatusBadge(p, imgRect, m_message);
     if (m_border) {
         p.setPen(QPen(QColor(0, 160, 255), 1));
         p.drawRect(QRect(0, toolbarHeight(), img.width() + 2, img.height() + 2)
@@ -1057,9 +1121,15 @@ void TranslatePinWindow::mouseMoveEvent(QMouseEvent* e) {
 
 void TranslatePinWindow::mouseDoubleClickEvent(QMouseEvent* e) {
     if (e->button() == Qt::LeftButton) {
-        copyPrimaryText();
-        setMessage(QStringLiteral("已复制"));
-        QTimer::singleShot(900, this, [this]() { m_message.clear(); update(); });
+        const bool ok = copyPrimaryText();
+        setMessage(ok ? QStringLiteral("已复制") : QStringLiteral("暂无可复制文本"));
+        QTimer::singleShot(900, this, [this]() {
+            m_message.clear();
+            if (m_canvas)
+                m_canvas->setToolTip(QString());
+            updateCanvas();
+            update();
+        });
     }
 }
 

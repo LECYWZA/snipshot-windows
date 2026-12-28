@@ -22,6 +22,7 @@ signals:
 
 protected:
     void focusInEvent(QFocusEvent* e) override;
+    void focusOutEvent(QFocusEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
     void mousePressEvent(QMouseEvent* e) override;
 
@@ -48,6 +49,7 @@ private slots:
 
 private:
     void checkHotkey(HotkeyEdit* edit, const QString& text);
+    Settings collect() const;
     void persist();
 
     QLineEdit* m_base;

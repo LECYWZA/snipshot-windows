@@ -11,6 +11,27 @@
 
 Ai::Ai(QObject* parent) : QObject(parent) {}
 
+static QString chatEndpoint(const Settings& st) {
+    QString base = st.apiBase.trimmed();
+    while (base.endsWith('/'))
+        base.chop(1);
+    return base + QStringLiteral("/chat/completions");
+}
+
+static QString replyErrorText(QNetworkReply* reply, const QByteArray& raw) {
+    QString msg = reply->errorString();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status > 0)
+        msg += QStringLiteral("（HTTP %1）").arg(status);
+    const QJsonObject obj = QJsonDocument::fromJson(raw).object();
+    QString detail = obj.value("error").toObject().value("message").toString();
+    if (detail.isEmpty())
+        detail = obj.value("message").toString();
+    if (!detail.isEmpty())
+        msg += QStringLiteral("：") + detail.left(240);
+    return msg;
+}
+
 QJsonObject Ai::baseRequest(const QImage& img, const QString& prompt) const {
     QByteArray bytes;
     QBuffer buf(&bytes);
@@ -37,6 +58,10 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
         return;
     }
     Settings st = Settings::load();
+    if (st.apiBase.trimmed().isEmpty() || st.model.trimmed().isEmpty()) {
+        emit error(QStringLiteral("请先在设置里填写 API 地址和模型"));
+        return;
+    }
     QJsonArray input;
     for (const QString& line : lines)
         input.append(line);
@@ -59,14 +84,15 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
     };
 
     auto* nam = new QNetworkAccessManager(this);
-    QNetworkRequest req(QUrl(st.apiBase + "/chat/completions"));
+    QNetworkRequest req(QUrl(chatEndpoint(st)));
+    req.setTransferTimeout(90000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Authorization", "Bearer " + st.apiKey.toUtf8());
     QNetworkReply* reply = nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply, nam, lines]() {
         const QByteArray raw = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
-            emit error(QStringLiteral("翻译接口失败: ") + reply->errorString());
+            emit error(QStringLiteral("翻译接口失败: ") + replyErrorText(reply, raw));
         } else {
             const QJsonObject obj = QJsonDocument::fromJson(raw).object();
             const QJsonArray choices = obj.value("choices").toArray();
@@ -105,6 +131,10 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
 
 void Ai::recognize(const QImage& img, const QString& mode) {
     Settings st = Settings::load();
+    if (st.apiBase.trimmed().isEmpty() || st.model.trimmed().isEmpty()) {
+        emit error(QStringLiteral("请先在设置里填写 API 地址和模型"));
+        return;
+    }
     QString prompt;
     if (mode == "ocr") {
         prompt = QStringLiteral(
@@ -116,8 +146,9 @@ void Ai::recognize(const QImage& img, const QString& mode) {
     }
 
     auto* nam = new QNetworkAccessManager(this);
-    QUrl url(st.apiBase + "/chat/completions");
+    QUrl url(chatEndpoint(st));
     QNetworkRequest req(url);
+    req.setTransferTimeout(90000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Authorization", "Bearer " + st.apiKey.toUtf8());
     const QJsonObject body = baseRequest(img, prompt);
@@ -125,7 +156,7 @@ void Ai::recognize(const QImage& img, const QString& mode) {
     connect(reply, &QNetworkReply::finished, this, [this, reply, nam, mode]() {
         const QByteArray raw = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
-            emit error(QString("API 请求失败: ") + reply->errorString());
+            emit error(QStringLiteral("API 请求失败: ") + replyErrorText(reply, raw));
         } else {
             const QJsonDocument doc = QJsonDocument::fromJson(raw);
             const QJsonObject obj = doc.object();
