@@ -7,6 +7,8 @@
 #include <QJsonArray>
 #include <QBuffer>
 #include <QUrl>
+#include <QRegularExpression>
+#include <QDebug>
 #include "settings.h"
 
 Ai::Ai(QObject* parent) : QObject(parent) {}
@@ -28,8 +30,84 @@ static QString replyErrorText(QNetworkReply* reply, const QByteArray& raw) {
     if (detail.isEmpty())
         detail = obj.value("message").toString();
     if (!detail.isEmpty())
-        msg += QStringLiteral("：") + detail.left(240);
+        msg += QStringLiteral("：") + detail.left(300);
     return msg;
+}
+
+// 兼容 GLM / DeepSeek / Qwen 以及普通 OpenAI 兼容模型。
+// “自动”完全不附加思考参数，避免给不支持该字段的模型添麻烦；
+// 明确开启/关闭时再按模型族映射到网关实际接受的参数。
+static void applyThinkingOptions(QJsonObject& body, const Settings& st) {
+    if (st.thinkingMode == QStringLiteral("auto"))
+        return;
+    const bool on = st.thinkingMode == QStringLiteral("on");
+    const QString model = st.model.trimmed().toLower();
+    if (model.contains(QStringLiteral("glm"))) {
+        if (on) {
+            // GLM-5.3-Flash 默认强制思考，不传参数即可；其他 GLM 尝试标准开关。
+            if (!model.contains(QStringLiteral("5.3")))
+                body.insert(QStringLiteral("enable_thinking"), true);
+        } else {
+            // 实测 GDY 网关 GLM-5.3-Flash：reasoning_effort=low 时 reasoning_tokens 为 0。
+            body.insert(QStringLiteral("reasoning_effort"), QStringLiteral("low"));
+            body.insert(QStringLiteral("enable_thinking"), false);
+        }
+    } else if (model.contains(QStringLiteral("deepseek"))) {
+        // GDY：high 触发思考；none 明确关闭（V4.1 默认非思考，1214 默认思考）。
+        body.insert(QStringLiteral("reasoning_effort"), on ? QStringLiteral("high") : QStringLiteral("none"));
+    } else if (model.contains(QStringLiteral("qwen"))) {
+        // Qwen3 系列使用顶层 enable_thinking；Qwen2.5 等纯 Instruct 模型保持原样。
+        if (model.contains(QStringLiteral("qwen3")))
+            body.insert(QStringLiteral("enable_thinking"), on);
+    } else {
+        body.insert(QStringLiteral("enable_thinking"), on);
+        if (on)
+            body.insert(QStringLiteral("reasoning_effort"), QStringLiteral("high"));
+    }
+}
+
+static void applyGenerationOptions(QJsonObject& body, const Settings& st) {
+    body.insert(QStringLiteral("temperature"), qBound(0.0, st.temperature, 2.0));
+    body.insert(QStringLiteral("max_tokens"), qBound(1024, st.maxTokens, 131072));
+    applyThinkingOptions(body, st);
+}
+
+static QString cleanModelText(QString text) {
+    text = text.trimmed();
+    text.remove(QRegularExpression(QStringLiteral("<think>[\\s\\S]*?</think>"),
+                                   QRegularExpression::CaseInsensitiveOption));
+    text = text.trimmed();
+    if (text.startsWith(QStringLiteral("```"))) {
+        const int nl = text.indexOf('\n');
+        if (nl > 0)
+            text = text.mid(nl + 1);
+        if (text.endsWith(QStringLiteral("```")))
+            text.chop(3);
+        text = text.trimmed();
+    }
+    return text;
+}
+
+static QString extractMessageText(const QJsonObject& message) {
+    const QJsonValue content = message.value(QStringLiteral("content"));
+    QString text;
+    if (content.isString()) {
+        text = content.toString();
+    } else if (content.isArray()) {
+        for (const QJsonValue& part : content.toArray()) {
+            if (part.isString()) {
+                text += part.toString();
+            } else if (part.isObject()) {
+                const QJsonObject obj = part.toObject();
+                const QString type = obj.value(QStringLiteral("type")).toString();
+                if (type.isEmpty() || type == QStringLiteral("text") || type == QStringLiteral("output_text"))
+                    text += obj.value(QStringLiteral("text")).toString();
+            }
+        }
+    }
+    if (text.trimmed().isEmpty())
+        text = message.value(QStringLiteral("reasoning_content")).toString();
+    return text;
 }
 
 QJsonObject Ai::baseRequest(const QImage& img, const QString& prompt) const {
@@ -44,12 +122,13 @@ QJsonObject Ai::baseRequest(const QImage& img, const QString& prompt) const {
     QJsonArray content{textPart, imagePart};
     QJsonObject msg{{"role", "user"}, {"content", content}};
     QJsonArray messages{msg};
-    return QJsonObject{
-        {"model", Settings::load().model},
-        {"messages", messages},
-        {"temperature", 0.1},
-        {"max_tokens", 2000}
+    const Settings st = Settings::load();
+    QJsonObject body{
+        {"model", st.model},
+        {"messages", messages}
     };
+    applyGenerationOptions(body, st);
+    return body;
 }
 
 void Ai::translateLines(const QStringList& lines, const QString& target) {
@@ -57,7 +136,7 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
         emit linesDone({});
         return;
     }
-    Settings st = Settings::load();
+    const Settings st = Settings::load();
     if (st.apiBase.trimmed().isEmpty() || st.model.trimmed().isEmpty()) {
         emit error(QStringLiteral("请先在设置里填写 API 地址和模型"));
         return;
@@ -65,12 +144,14 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
     QJsonArray input;
     for (const QString& line : lines)
         input.append(line);
-    const QString head = target.isEmpty()
+    const QString wanted = target.trimmed();
+    const bool autoTarget = wanted.isEmpty() || wanted.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0;
+    const QString head = autoTarget
         ? QStringLiteral("你是截图翻译引擎。输入是一个 JSON 字符串数组，每个元素是画面中一行文字（按从上到下顺序）。\n"
                          "请逐条翻译：中文翻译成英文，其他语言翻译成简体中文；数字、百分比、代码、专有名词保持原样。\n")
         : QStringLiteral("你是截图翻译引擎。输入是一个 JSON 字符串数组，每个元素是画面中一行文字（按从上到下顺序）。\n"
                          "请逐行翻译成%1，自动识别源语言；如果某行本来就是%1就原样返回；"
-                         "数字、百分比、代码、专有名词保持原样。\n").arg(target);
+                         "数字、百分比、代码、专有名词保持原样。\n").arg(wanted);
     const QString prompt = head +
         QStringLiteral("只输出一个 JSON 字符串数组，长度和顺序必须与输入完全一致，不要 markdown 代码块，不要任何解释。\n\n输入：")
         + QString::fromUtf8(QJsonDocument(input).toJson(QJsonDocument::Compact));
@@ -78,50 +159,83 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
     QJsonArray messages{QJsonObject{{"role", "user"}, {"content", prompt}}};
     QJsonObject body{
         {"model", st.model},
-        {"messages", messages},
-        {"temperature", 0.1},
-        {"max_tokens", 4000}
+        {"messages", messages}
     };
+    applyGenerationOptions(body, st);
+    qInfo() << "AI 翻译请求: 模型" << st.model << "目标" << (autoTarget ? QStringLiteral("auto") : wanted)
+            << "温度" << st.temperature << "思考" << st.thinkingMode
+            << "max_tokens" << st.maxTokens << "行数" << lines.size();
 
     auto* nam = new QNetworkAccessManager(this);
     QNetworkRequest req(QUrl(chatEndpoint(st)));
-    req.setTransferTimeout(90000);
+    req.setTransferTimeout(180000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Authorization", "Bearer " + st.apiKey.toUtf8());
     QNetworkReply* reply = nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, lines]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, lines, model = st.model]() {
         const QByteArray raw = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
-            emit error(QStringLiteral("翻译接口失败: ") + replyErrorText(reply, raw));
+            const QString err = QStringLiteral("翻译接口失败: ") + replyErrorText(reply, raw);
+            qWarning() << "AI 翻译失败:" << model << err;
+            emit error(err);
         } else {
             const QJsonObject obj = QJsonDocument::fromJson(raw).object();
             const QJsonArray choices = obj.value("choices").toArray();
-            QString text = choices.isEmpty()
-                               ? QString()
-                               : choices.first().toObject().value("message").toObject().value("content").toString();
-            text = text.trimmed();
-            // 去掉模型偶尔加的 markdown 代码块
-            if (text.startsWith("```")) {
-                const int nl = text.indexOf('\n');
-                if (nl > 0)
-                    text = text.mid(nl + 1);
-                if (text.endsWith("```"))
-                    text.chop(3);
-                text = text.trimmed();
-            }
-            QJsonParseError perr;
-            const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8(), &perr);
-            if (perr.error != QJsonParseError::NoError || !doc.isArray()) {
-                emit error(QStringLiteral("翻译结果解析失败: ") + text.left(200));
+            if (choices.isEmpty()) {
+                QString detail = obj.value("error").toObject().value("message").toString();
+                if (detail.isEmpty())
+                    detail = obj.value("message").toString();
+                const QString err = detail.isEmpty()
+                                        ? QStringLiteral("翻译接口返回为空: ") + QString::fromUtf8(raw.left(240))
+                                        : QStringLiteral("翻译接口错误: ") + detail.left(300);
+                qWarning() << "AI 翻译失败:" << model << err;
+                emit error(err);
             } else {
-                QStringList out;
-                for (const QJsonValue& v : doc.array())
-                    out << v.toString();
-                while (out.size() < lines.size())
-                    out << lines.at(out.size());
-                out = out.mid(0, lines.size());
-                qInfo() << "translateLines 完成:" << out.size() << "条";
-                emit linesDone(out);
+                const QJsonObject choice = choices.first().toObject();
+                const qint64 finish = choice.value("finish_reason").toVariant().toLongLong();
+                QString finishReason = choice.value("finish_reason").toVariant().toString();
+                if (finishReason.isEmpty())
+                    finishReason = QString::number(finish);
+                const QJsonObject msg = choice.value("message").toObject();
+                const QString text = cleanModelText(extractMessageText(msg));
+                QJsonParseError perr;
+                QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8(), &perr);
+                // 少数模型仍会在 JSON 前后加一句说明：只截取最外层数组再解析一次。
+                if ((perr.error != QJsonParseError::NoError || !doc.isArray())) {
+                    const int first = text.indexOf('[');
+                    const int last = text.lastIndexOf(']');
+                    if (first >= 0 && last > first)
+                        doc = QJsonDocument::fromJson(text.mid(first, last - first + 1).toUtf8(), &perr);
+                }
+                if (perr.error != QJsonParseError::NoError || !doc.isArray()) {
+                    QString err = QStringLiteral("翻译结果解析失败（finish_reason=%1）: %2")
+                                      .arg(finishReason, text.isEmpty() ? QStringLiteral("模型未返回最终内容")
+                                                                        : text.left(180));
+                    if (finishReason == QStringLiteral("length"))
+                        err += QStringLiteral("。输出达到上限，请在设置里调大“最大输出 Token”或关闭思考");
+                    qWarning() << "AI 翻译失败:" << model << err;
+                    emit error(err);
+                } else {
+                    QStringList out;
+                    for (const QJsonValue& v : doc.array())
+                        out << v.toVariant().toString();
+                    const int got = out.size();
+                    if (finishReason == QStringLiteral("length") && got < lines.size()) {
+                        const QString err = QStringLiteral("模型输出被截断（finish_reason=length，仅返回 %1/%2 行）。"
+                                                           "请在设置里调大“最大输出 Token”或关闭思考")
+                                                .arg(got).arg(lines.size());
+                        qWarning() << "AI 翻译失败:" << model << err;
+                        emit error(err);
+                        reply->deleteLater();
+                        nam->deleteLater();
+                        return;
+                    }
+                    while (out.size() < lines.size())
+                        out << lines.at(out.size());
+                    out = out.mid(0, lines.size());
+                    qInfo() << "translateLines 完成:" << out.size() << "条" << "finish=" << finishReason;
+                    emit linesDone(out);
+                }
             }
         }
         reply->deleteLater();
@@ -130,7 +244,7 @@ void Ai::translateLines(const QStringList& lines, const QString& target) {
 }
 
 void Ai::recognize(const QImage& img, const QString& mode) {
-    Settings st = Settings::load();
+    const Settings st = Settings::load();
     if (st.apiBase.trimmed().isEmpty() || st.model.trimmed().isEmpty()) {
         emit error(QStringLiteral("请先在设置里填写 API 地址和模型"));
         return;
@@ -148,26 +262,38 @@ void Ai::recognize(const QImage& img, const QString& mode) {
     auto* nam = new QNetworkAccessManager(this);
     QUrl url(chatEndpoint(st));
     QNetworkRequest req(url);
-    req.setTransferTimeout(90000);
+    req.setTransferTimeout(180000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Authorization", "Bearer " + st.apiKey.toUtf8());
     const QJsonObject body = baseRequest(img, prompt);
+    qInfo() << "AI 图像请求: 模型" << st.model << "温度" << st.temperature
+            << "思考" << st.thinkingMode << "max_tokens" << st.maxTokens << "模式" << mode;
     QNetworkReply* reply = nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, mode]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, mode, model = st.model]() {
         const QByteArray raw = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
-            emit error(QStringLiteral("API 请求失败: ") + replyErrorText(reply, raw));
+            const QString err = QStringLiteral("API 请求失败: ") + replyErrorText(reply, raw);
+            qWarning() << "AI 请求失败:" << model << mode << err;
+            emit error(err);
         } else {
             const QJsonDocument doc = QJsonDocument::fromJson(raw);
             const QJsonObject obj = doc.object();
             const QJsonArray choices = obj.value("choices").toArray();
             if (choices.isEmpty()) {
-                emit error("API 返回为空: " + QString::fromUtf8(raw.left(300)));
+                QString detail = obj.value("error").toObject().value("message").toString();
+                if (detail.isEmpty())
+                    detail = QStringLiteral("API 返回为空: ") + QString::fromUtf8(raw.left(300));
+                qWarning() << "AI 请求失败:" << model << mode << detail;
+                emit error(detail);
             } else {
-                const QJsonObject m = choices.first().toObject().value("message").toObject();
-                QString text = m.value("content").toString();
+                const QJsonObject choice = choices.first().toObject();
+                const QString finishReason = choice.value("finish_reason").toVariant().toString();
+                const QJsonObject m = choice.value("message").toObject();
+                QString text = cleanModelText(extractMessageText(m));
+                if (finishReason == QStringLiteral("length"))
+                    qWarning() << "AI 输出达到 max_tokens 上限，可能被截断:" << model << mode << text.size();
                 if (text.trimmed().isEmpty())
-                    text = m.value("reasoning_content").toString();
+                    qWarning() << "AI 返回空内容:" << model << mode << "finish" << finishReason;
                 emit done(text.trimmed());
             }
         }

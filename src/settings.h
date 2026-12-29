@@ -8,7 +8,10 @@ struct Settings {
     QString apiBase  = "https://api.openai.com/v1";
     QString apiKey;                                   // 留空，设置里填写
     QString model    = "gpt-4o-mini";
-    QString translateTarget = QStringLiteral("简体中文");   // 默认翻译目标语言
+    double  temperature = 0.30;                      // 0~2，越低越稳定
+    QString thinkingMode = "auto";                   // auto / on / off（按模型族自动映射参数）
+    int     maxTokens = 8192;                        // 单次最大输出，思考模型需要留足空间
+    QString translateTarget = QStringLiteral("auto");   // auto：中文→英文、其他→简体中文
     QString saveDir;  // 默认 ~/图片/截图
     // 快捷键（仅用于展示/Windows 注册；Linux Wayland 走 GNOME 自定义快捷键）
 #ifdef Q_OS_WIN

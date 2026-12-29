@@ -27,7 +27,17 @@ Settings Settings::load() {
     st.apiBase  = s.value("api/base", st.apiBase).toString();
     st.apiKey   = s.value("api/key", st.apiKey).toString();
     st.model    = s.value("api/model", st.model).toString();
+    st.temperature = qBound(0.0, s.value("api/temperature", st.temperature).toDouble(), 2.0);
+    st.thinkingMode = s.value("api/thinking", st.thinkingMode).toString().toLower();
+    if (st.thinkingMode != "auto" && st.thinkingMode != "on" && st.thinkingMode != "off")
+        st.thinkingMode = "auto";
+    st.maxTokens = qBound(1024, s.value("api/maxTokens", st.maxTokens).toInt(), 131072);
+    const bool autoTargetMigrated = s.value("translate/autoDefaultApplied", false).toBool();
     st.translateTarget = s.value("translate/target", st.translateTarget).toString();
+    // 旧版本默认值是“简体中文”，导致中文截图翻成中文、看起来毫无变化。
+    // 首次加载旧配置时升级为自动中英互译；用户在新版设置里明确保存语言后写入标记，不再迁移。
+    if (!autoTargetMigrated && st.translateTarget == QStringLiteral("简体中文"))
+        st.translateTarget = QStringLiteral("auto");
     st.saveDir  = s.value("save/dir", defaultSaveDir()).toString().trimmed();
     if (st.saveDir.isEmpty())
         st.saveDir = defaultSaveDir();
@@ -63,7 +73,11 @@ void Settings::save() const {
     QSettings s;
     s.setValue("api/base", apiBase);    s.setValue("api/key", apiKey);
     s.setValue("api/model", model);
+    s.setValue("api/temperature", temperature);
+    s.setValue("api/thinking", thinkingMode);
+    s.setValue("api/maxTokens", maxTokens);
     s.setValue("translate/target", translateTarget);
+    s.setValue("translate/autoDefaultApplied", true);
     s.setValue("save/dir", saveDir);
     s.setValue("hotkey/snip", hkSnip);
     s.setValue("hotkey/pin", hkPin);

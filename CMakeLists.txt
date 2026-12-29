@@ -24,10 +24,14 @@ add_executable(snipshot
     src/ai.cpp
     src/settingsdialog.cpp
     src/hotkeys.cpp
+    src/theme.cpp
+    src/icons.cpp
 )
 
 if(WIN32)
     target_sources(snipshot PRIVATE src/ocr_win.cpp)
+    target_sources(snipshot PRIVATE resources/app.rc)
+    target_include_directories(snipshot PRIVATE resources)
     target_link_libraries(snipshot PRIVATE
         Qt6::Widgets
         Qt6::Network

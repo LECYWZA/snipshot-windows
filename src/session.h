@@ -33,7 +33,7 @@ public:
         QRectF rect;          // 未旋转的全局矩形
         QPointF a, b;         // 箭头起点/终点（全局）
         QPolygonF path;       // 画笔路径（全局）
-        QColor color = QColor(255, 60, 60);
+        QColor color = QColor(255, 93, 108);
         qreal width = 3;
         QString text;
         qreal rotation = 0;   // 度
@@ -41,6 +41,9 @@ public:
         bool bold = false;
         bool italic = false;
         bool outline = true;  // 文字白色描边
+        QColor outlineColor = QColor(255, 255, 255);
+        qreal outlineWidth = 1.5;
+        bool solidMosaic = false;   // 马赛克：像素化 / 不透明纯色遮盖
     };
 
     explicit CaptureSession(const QImage& fullImage, const QList<ScreenShot>& shots,
@@ -125,6 +128,12 @@ public:
     bool textBold() const;
     bool textItalic() const;
     bool textOutline() const;
+    QColor textOutlineColor() const;
+    void setTextOutlineColor(const QColor& c);
+    qreal textOutlineWidth() const;
+    void setOutlineWidth(qreal w);
+    bool mosaicSolid() const { return m_mosaicSolid; }
+    void setMosaicSolid(bool solid);
 
     // 滚轮缩放选中的标注（文字同时缩放字号）
     void scaleSelected(qreal factor);
@@ -169,7 +178,7 @@ private:
     QPoint m_start;
 
     Tool m_tool = Rect;
-    QColor m_color = QColor(255, 60, 60);
+    QColor m_color = QColor(255, 93, 108);
     qreal m_width = 3;
     QList<Ann> m_anns;
     int m_selected = -1;
@@ -190,9 +199,13 @@ private:
 
     bool m_picker = false;
     QPoint m_pickerPos;
+    Tool m_toolBeforePicker = Rect;
     bool m_textBold = false;
     bool m_textItalic = false;
     bool m_textOutline = true;
+    QColor m_textOutlineColor = QColor(255, 255, 255);
+    qreal m_textOutlineWidth = 1.5;
+    bool m_mosaicSolid = false;
 
     bool m_selMoving = false;
     bool m_selResizing = false;

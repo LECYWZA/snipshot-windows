@@ -1,5 +1,7 @@
 #include "session.h"
 #include "screenutil.h"
+#include "theme.h"
+#include "icons.h"
 
 #include <QPainter>
 #include <QGuiApplication>
@@ -10,11 +12,14 @@
 #include <QtMath>
 #include <QFontMetrics>
 #include <QLineF>
+#include <QPainterPath>
+#include <QTextLayout>
+#include <QTextOption>
 #include <cmath>
 
-static const QColor kMask(0, 0, 0, 130);
-static const QColor kAccent(0, 160, 255);
-static const QColor kFrame(0, 190, 255);
+static const QColor kMask(8, 10, 17, 148);
+static const QColor kAccent(96, 150, 255);
+static const QColor kFrame(124, 169, 255);
 
 static qreal angleDeg(const QPointF& c, const QPointF& p) {
     return qRadiansToDegrees(std::atan2(p.y() - c.y(), p.x() - c.x()));
@@ -452,6 +457,8 @@ void CaptureSession::beginAnnotation(const QPoint& global) {
     a.width = m_width;
     if (m_tool == Pen)
         a.path.append(global);
+    if (m_tool == Mosaic)
+        a.solidMosaic = m_mosaicSolid;
     m_anns.append(a);
     m_selected = m_anns.size() - 1;
     m_drawing = true;
@@ -511,6 +518,8 @@ void CaptureSession::beginText(const QPoint& global) {
     a.bold = m_textBold;
     a.italic = m_textItalic;
     a.outline = m_textOutline;
+    a.outlineColor = m_textOutlineColor;
+    a.outlineWidth = m_textOutlineWidth;
     m_anns.append(a);
     m_selected = m_anns.size() - 1;
     m_editing = m_selected;
@@ -674,13 +683,21 @@ void CaptureSession::resizeSelected(int handle, const QPoint& global) {
     QRectF nr = r.normalized();
     if (nr.width() < 1.0) nr.setWidth(1.0);
     if (nr.height() < 1.0) nr.setHeight(1.0);
+    // 旋转后的对象：局部坐标里缩放会让中心偏移，直接改 rect 会把旋转支点一起带走，
+    // 导致固定不动的那条对边在屏幕上“跑位”。这里补偿中心偏移，保证对边锚点世界坐标不变。
+    QPointF rotateShift(0, 0);
+    if (!qFuzzyIsNull(a.rotation)) {
+        const QPointF oldCenter = orig.center();
+        const QPointF rawCenter = nr.center();
+        rotateShift = rotatePoint(rawCenter, oldCenter, a.rotation) - rawCenter;
+    }
+    nr.translate(rotateShift);
     a.rect = nr;
     if (a.tool == Arrow) {
         auto mapPoint = [&](const QPointF& p) {
             const qreal fx = orig.width() > 0 ? (p.x() - orig.left()) / orig.width() : 0.5;
             const qreal fy = orig.height() > 0 ? (p.y() - orig.top()) / orig.height() : 0.5;
-            return QPointF(raw.left() + fx * raw.width(),
-                           raw.top() + fy * raw.height());
+            return QPointF(raw.left() + fx * raw.width(), raw.top() + fy * raw.height()) + rotateShift;
         };
         a.a = mapPoint(m_resizeOrigA);
         a.b = mapPoint(m_resizeOrigB);
@@ -704,7 +721,16 @@ void CaptureSession::updateRotate(const QPoint& global) {
         return;
     Ann& a = m_anns[m_selected];
     const qreal cur = angleDeg(rotCenter(a), global);
-    a.rotation = m_rotateStartValue + (cur - m_rotateStartAngle);
+    // 指针跨过 atan2 的 ±180° 分界线时补偿 360°，避免对象突然整圈跳转。
+    qreal delta = cur - m_rotateStartAngle;
+    while (delta > 180.0) delta -= 360.0;
+    while (delta < -180.0) delta += 360.0;
+    qreal value = m_rotateStartValue + delta;
+    if (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier)
+        value = qRound(value / 15.0) * 15.0;
+    while (value > 180.0) value -= 360.0;
+    while (value < -180.0) value += 360.0;
+    a.rotation = value;
     emit changed();
 }
 
@@ -794,25 +820,60 @@ bool CaptureSession::textOutline() const {
     return idx >= 0 ? m_anns[idx].outline : m_textOutline;
 }
 
-void CaptureSession::toggleTextBold() {
-    m_textBold = !m_textBold;
+QColor CaptureSession::textOutlineColor() const {
     const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    return idx >= 0 ? m_anns[idx].outlineColor : m_textOutlineColor;
+}
+
+void CaptureSession::setTextOutlineColor(const QColor& c) {
+    if (!c.isValid())
+        return;
+    m_textOutlineColor = c;
+    const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    if (idx >= 0)
+        m_anns[idx].outlineColor = c;
+    emit changed();
+}
+
+qreal CaptureSession::textOutlineWidth() const {
+    const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    return idx >= 0 ? m_anns[idx].outlineWidth : m_textOutlineWidth;
+}
+
+void CaptureSession::setOutlineWidth(qreal w) {
+    m_textOutlineWidth = qBound(0.5, w, 8.0);
+    const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    if (idx >= 0)
+        m_anns[idx].outlineWidth = m_textOutlineWidth;
+    emit changed();
+}
+
+void CaptureSession::setMosaicSolid(bool solid) {
+    m_mosaicSolid = solid;
+    if (m_selected >= 0 && m_selected < m_anns.size() && m_anns[m_selected].tool == Mosaic)
+        m_anns[m_selected].solidMosaic = solid;
+    emit changed();
+}
+
+void CaptureSession::toggleTextBold() {
+    const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    m_textBold = !(idx >= 0 ? m_anns[idx].bold : m_textBold);
     if (idx >= 0)
         m_anns[idx].bold = m_textBold;
     emit changed();
 }
 
 void CaptureSession::toggleTextItalic() {
-    m_textItalic = !m_textItalic;
     const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    m_textItalic = !(idx >= 0 ? m_anns[idx].italic : m_textItalic);
     if (idx >= 0)
         m_anns[idx].italic = m_textItalic;
     emit changed();
 }
 
 void CaptureSession::toggleTextOutline() {
-    m_textOutline = !m_textOutline;
     const int idx = textStyleIndex(m_editing, m_selected, m_anns);
+    m_textOutline = !(idx >= 0 ? m_anns[idx].outline : m_textOutline);
     if (idx >= 0)
         m_anns[idx].outline = m_textOutline;
     emit changed();
@@ -850,17 +911,24 @@ void CaptureSession::scaleSelected(qreal factor) {
             p = QPointF(nr.left() + (p.x() - old.left()) / qMax(1.0, old.width()) * nr.width(),
                         nr.top() + (p.y() - old.top()) / qMax(1.0, old.height()) * nr.height());
     }
-    if (a.tool == Text)
+    if (a.tool == Text) {
         a.width = qBound(8.0, a.width * factor, 200.0);
+        a.outlineWidth = qBound(0.5, a.outlineWidth * factor, 8.0);
+    }
     a.rect = nr;
     emit changed();
 }
 
 void CaptureSession::setPicker(bool on) {
+    if (on && !m_picker)
+        m_toolBeforePicker = m_tool;
     m_picker = on;
     if (on) {
         m_tool = Move;
         m_editing = -1;
+    } else if (m_tool == Move) {
+        // 取色结束后回到取色前的工具，直接继续绘制（纯色马赛克/文字描边都能用）。
+        m_tool = m_toolBeforePicker;
     }
     emit changed();
 }
@@ -883,6 +951,9 @@ void CaptureSession::copyColorAt(const QPoint& global) {
     if (!c.isValid())
         return;
     QApplication::clipboard()->setText(c.name(QColor::HexRgb));
+    m_color = c;
+    if (m_selected >= 0 && m_selected < m_anns.size())
+        m_anns[m_selected].color = c;
     qInfo() << "取色:" << c.name(QColor::HexRgb) << c.name(QColor::HexArgb) << c;
 }
 
@@ -940,6 +1011,42 @@ QImage CaptureSession::currentResult() const {
     return out;
 }
 
+// 把可换行文字排版成矢量字形路径：描边是真正沿字形轮廓的圆角描边，
+// 粗细、颜色可控，不会出现旧版八方向偏移绘制的锯齿和粗细不均。
+static QPainterPath textGlyphPath(const CaptureSession::Ann& a)
+{
+    QPainterPath path;
+    if (a.text.isEmpty())
+        return path;
+    QFont f;
+    f.setPixelSize(qMax(10, qRound(a.width)));
+    f.setBold(a.bold);
+    f.setItalic(a.italic);
+    QTextLayout layout(a.text, f);
+    QTextOption option;
+    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    layout.setTextOption(option);
+    layout.beginLayout();
+    qreal y = 0;
+    while (true) {
+        QTextLine line = layout.createLine();
+        if (!line.isValid())
+            break;
+        line.setLineWidth(qMax(1.0, a.rect.width()));
+        line.setPosition(QPointF(0, y));
+        const int start = line.textStart();
+        const int len = line.textLength();
+        if (len > 0) {
+            const QString part = a.text.mid(start, len);
+            // addText 的坐标是基线；QTextLine::ascent() 给出同一基线位置。
+            path.addText(a.rect.topLeft() + line.position() + QPointF(0, line.ascent()), f, part);
+        }
+        y += line.height();
+    }
+    layout.endLayout();
+    return path;
+}
+
 void CaptureSession::drawAnn(QPainter& p, const Ann& a, bool editing, const QImage& source) const {
     const QPointF c = rotCenter(a);
     p.save();
@@ -977,35 +1084,39 @@ void CaptureSession::drawAnn(QPainter& p, const Ann& a, bool editing, const QIma
             p.drawPolyline(a.path.constData(), a.path.size());
         break;
     case Mosaic: {
-        QImage sub = source.copy(sourceRectFor(source, a.rect.toRect()));
-        if (!sub.isNull()) {
-            const QImage small = sub.scaled(qMax(1, sub.width() / 10), qMax(1, sub.height() / 10),
-                                           Qt::IgnoreAspectRatio, Qt::FastTransformation);
-            p.drawImage(a.rect, small.scaled(sub.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation));
+        if (a.solidMosaic) {
+            // 纯色模式：用不透明的单一颜色整块覆盖，完全不保留底下像素。
+            // 想保留画面做模糊/像素化时切回“像素化马赛克”模式即可。
+            QColor solid = a.color;
+            solid.setAlpha(255);
+            p.save();
+            p.setPen(Qt::NoPen);
+            p.fillRect(a.rect, solid);
+            p.restore();
+        } else {
+            QImage sub = source.copy(sourceRectFor(source, a.rect.toRect()));
+            if (!sub.isNull()) {
+                const QImage small = sub.scaled(qMax(1, sub.width() / 10), qMax(1, sub.height() / 10),
+                                               Qt::IgnoreAspectRatio, Qt::FastTransformation);
+                p.drawImage(a.rect, small.scaled(sub.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation));
+            }
         }
         break;
     }
     case Text:
         if (!editing) {
-            QFont f;
-            f.setPixelSize(qMax(10, qRound(a.width)));
-            f.setBold(a.bold);
-            f.setItalic(a.italic);
-            p.setFont(f);
-            if (a.outline && !a.text.isEmpty()) {
-                const int off = qMax(1, qRound(a.width / 14.0));
-                p.setPen(Qt::white);
-                for (int dx = -off; dx <= off; dx += off) {
-                    for (int dy = -off; dy <= off; dy += off) {
-                        if (dx == 0 && dy == 0)
-                            continue;
-                        p.drawText(a.rect.translated(dx, dy),
-                                   Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, a.text);
-                    }
+            const QPainterPath path = textGlyphPath(a);
+            if (!path.isEmpty()) {
+                p.save();
+                if (a.outline && a.outlineWidth > 0) {
+                    p.setBrush(Qt::NoBrush);
+                    p.setPen(QPen(a.outlineColor, a.outlineWidth * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    p.strokePath(path, p.pen());
                 }
+                p.setPen(Qt::NoPen);
+                p.fillPath(path, a.color);
+                p.restore();
             }
-            p.setPen(a.color);
-            p.drawText(a.rect, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, a.text);
         }
         break;
     }
@@ -1074,19 +1185,23 @@ void CaptureSession::paint(QPainter& p, QScreen* screen, const QRect& dirtyLocal
             drawNormalPart(sel);
         for (const Ann& a : m_anns)
             drawAnn(p, a, a.tool == Text && m_editing >= 0 && &a == &m_anns[m_editing], disp);
-        p.setRenderHint(QPainter::Antialiasing, false);
-        p.setPen(QPen(kAccent, 1));
         if (!sel.isEmpty()) {
-            p.drawRect(sel.adjusted(0, 0, -1, -1));
-            QFont f;
-            f.setPixelSize(12);
+            p.save();
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setPen(QPen(kAccent, 1.25));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(QRectF(sel).adjusted(0.5, 0.5, -0.5, -0.5));
+            const QFont f = Theme::uiFont(12, QFont::DemiBold);
+            const QFontMetrics fm(f);
+            const QString sizeText = QStringLiteral("%1 × %2").arg(sel.width()).arg(sel.height());
+            const QRectF pill(sel.left() + 10, sel.top() + 10, fm.horizontalAdvance(sizeText) + 22, 25);
+            p.setPen(QPen(QColor(124, 169, 255, 95), 1));
+            p.setBrush(QColor(17, 21, 32, 228));
+            p.drawRoundedRect(pill, 12, 12);
             p.setFont(f);
-            QRect r(sel.left(), sel.top() - 22, 160, 20);
-            if (r.top() < m_desk.top())
-                r.moveTop(sel.top() + 4);
-            p.setPen(Qt::white);
-            p.drawText(r, Qt::AlignLeft | Qt::AlignVCenter,
-                       QString("%1 × %2").arg(sel.width()).arg(sel.height()));
+            p.setPen(QColor(214, 228, 255));
+            p.drawText(pill, Qt::AlignCenter, sizeText);
+            p.restore();
         }
     }
     p.restore();
@@ -1100,16 +1215,22 @@ void CaptureSession::paintSelectionHandles(QPainter& p, QScreen* screen) const {
     p.save();
     p.translate(-sr.topLeft());
     p.setClipRect(sr);
-    p.setRenderHint(QPainter::Antialiasing, false);
-    p.setPen(QPen(QColor(0, 120, 200), 1));
-    p.setBrush(Qt::white);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(53, 108, 222), 1));
+    p.setBrush(QColor(246, 249, 255));
     const QPoint pts[8] = {
         s.topLeft(), s.topRight(), s.bottomLeft(), s.bottomRight(),
         QPoint(s.center().x(), s.top()), QPoint(s.center().x(), s.bottom()),
         QPoint(s.left(), s.center().y()), QPoint(s.right(), s.center().y())
     };
-    for (const QPoint& pt : pts)
-        p.drawRect(QRect(pt - QPoint(4, 4), QSize(8, 8)));
+    for (const QPoint& pt : pts) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 70));
+        p.drawRoundedRect(QRectF(pt.x() - 4.0, pt.y() - 3.0, 8.5, 8.5), 2.4, 2.4);
+        p.setPen(QPen(QColor(53, 108, 222), 1));
+        p.setBrush(QColor(246, 249, 255));
+        p.drawRoundedRect(QRectF(pt.x() - 3.5, pt.y() - 3.5, 7.5, 7.5), 2.0, 2.0);
+    }
     p.restore();
 }
 
@@ -1129,7 +1250,10 @@ void CaptureSession::paintHandles(QPainter& p, QScreen* screen) const {
     p.translate(-sr.topLeft());
     p.setClipRect(sr);
     p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(QPen(kFrame, 1, Qt::DashLine));
+    p.setPen(QPen(QColor(137, 177, 255, 165), 1.1, Qt::CustomDashLine));
+    QPen framePen = p.pen();
+    framePen.setDashPattern({5.0, 4.0});
+    p.setPen(framePen);
     p.setBrush(Qt::NoBrush);
     p.translate(c);
     p.rotate(a.rotation);
@@ -1145,9 +1269,11 @@ void CaptureSession::paintHandles(QPainter& p, QScreen* screen) const {
     const QPointF b(c.x(), a.rect.bottom());
     const QPointF l(a.rect.left(), c.y());
     const QPointF r(a.rect.right(), c.y());
-    p.setBrush(Qt::white);
-    p.setPen(QPen(QColor(0, 120, 200), 1));
-    auto handle = [&](const QPointF& pt) { p.drawRect(QRectF(pt.x() - 4, pt.y() - 4, 8, 8)); };
+    auto handle = [&](const QPointF& pt) {
+        p.setPen(QPen(QColor(46, 98, 208), 1));
+        p.setBrush(QColor(247, 250, 255));
+        p.drawRoundedRect(QRectF(pt.x() - 3.5, pt.y() - 3.5, 7.0, 7.0), 1.8, 1.8);
+    };
     if (frameTools) {
         handle(tl); handle(tr); handle(bl); handle(br);
         handle(t); handle(b); handle(l); handle(r);
@@ -1160,18 +1286,20 @@ void CaptureSession::paintHandles(QPainter& p, QScreen* screen) const {
     const QPointF rot = br + right * 22.0 - up * 22.0;
     const QPointF check = tr + right * 18.0 + up * 18.0;
     const QPointF del = bl - right * 18.0 + up * 18.0;
-    p.setPen(QPen(QColor(0, 200, 120), 2));
-    p.drawEllipse(check, 9, 9);
-    p.drawText(QRectF(check.x() - 8, check.y() - 8, 16, 16), Qt::AlignCenter, QStringLiteral("✓"));
-    p.setPen(QPen(kFrame, 2));
-    p.drawEllipse(rot, 9, 9);
-    p.drawText(QRectF(rot.x() - 8, rot.y() - 8, 16, 16), Qt::AlignCenter, QStringLiteral("↻"));
-    p.setPen(QPen(QColor(255, 90, 90), 2));
-    p.setBrush(QColor(0, 0, 0, 130));
-    p.drawEllipse(del, 9, 9);
-    p.setPen(QPen(Qt::white, 2));
-    p.drawLine(del + QPointF(-4, -4), del + QPointF(4, 4));
-    p.drawLine(del + QPointF(-4, 4), del + QPointF(4, -4));
+    auto orb = [&](const QPointF& pos) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 82));
+        p.drawEllipse(pos + QPointF(0, 1.5), 10.8, 10.8);
+        p.setBrush(QColor(23, 27, 40, 246));
+        p.setPen(QPen(QColor(255, 255, 255, 52), 1));
+        p.drawEllipse(pos, 9.5, 9.5);
+    };
+    orb(check);
+    Icons::draw(p, Icons::Id::Check, QRectF(check.x() - 6.3, check.y() - 6.3, 12.6, 12.6), Theme::success(), 1.9);
+    orb(rot);
+    Icons::draw(p, Icons::Id::Rotate, QRectF(rot.x() - 6.5, rot.y() - 6.5, 13, 13), QColor(158, 192, 255), 1.8);
+    orb(del);
+    Icons::draw(p, Icons::Id::Trash, QRectF(del.x() - 6.3, del.y() - 6.3, 12.6, 12.6), QColor(255, 128, 128), 1.65);
     p.restore();
 }
 

@@ -1,5 +1,7 @@
 #include "clipboard.h"
 #include "settings.h"
+#include "theme.h"
+#include "icons.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -78,7 +80,7 @@ public:
         : QStyledItemDelegate(parent), m_mgr(mgr) {}
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
-        return QSize(0, 58);
+        return QSize(0, 68);
     }
 
     void paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override {
@@ -89,21 +91,25 @@ public:
         const ClipItem& c = items[i];
         p->save();
         p->setRenderHint(QPainter::Antialiasing, true);
-        QRect r = opt.rect.adjusted(4, 3, -4, -3);
+        const QRectF r = QRectF(opt.rect).adjusted(3, 3, -3, -3);
         if (opt.state & QStyle::State_Selected) {
-            p->setPen(Qt::NoPen);
-            p->setBrush(QColor(43, 58, 74));
-            p->drawRoundedRect(r, 6, 6);
+            p->setPen(QPen(QColor(96, 150, 255, 135), 1));
+            p->setBrush(QColor(29, 44, 72));
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
         } else if (opt.state & QStyle::State_MouseOver) {
-            p->setPen(Qt::NoPen);
-            p->setBrush(QColor(38, 38, 43));
-            p->drawRoundedRect(r, 6, 6);
+            p->setPen(QPen(QColor(255, 255, 255, 22), 1));
+            p->setBrush(QColor(31, 37, 53));
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+        } else {
+            p->setPen(QPen(QColor(255, 255, 255, 10), 1));
+            p->setBrush(QColor(23, 27, 39));
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
         }
 
-        QRect thumb(r.left() + 8, r.top() + 6, 76, 44);
-        p->setPen(Qt::NoPen);
-        p->setBrush(QColor(38, 38, 43));
-        p->drawRoundedRect(thumb, 4, 4);
+        const QRectF thumb(r.left() + 11, r.center().y() - 22, 66, 44);
+        p->setPen(QPen(QColor(255, 255, 255, 16), 1));
+        p->setBrush(c.kind == ClipItem::Image ? QColor(15, 18, 27) : QColor(30, 40, 61));
+        p->drawRoundedRect(thumb, 8, 8);
 
         QString title;
         if (c.kind == ClipItem::Image) {
@@ -119,36 +125,47 @@ public:
             }
             const QPixmap& s = it.value().scaled;
             if (!s.isNull()) {
-                p->drawPixmap(thumb.center() - QPoint(s.width() / 2, s.height() / 2), s);
+                const QPixmap rounded = s.scaled(60, 38, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                p->drawPixmap(QPointF(thumb.center().x() - rounded.width() / 2.0,
+                                      thumb.center().y() - rounded.height() / 2.0), rounded);
                 title = QStringLiteral("图片  %1×%2").arg(it.value().original.width()).arg(it.value().original.height());
             } else {
                 title = QStringLiteral("图片（文件缺失）");
             }
         } else {
-            p->setPen(QColor(154, 160, 166));
-            QFont tf = opt.font;
-            tf.setPixelSize(13);
-            p->setFont(tf);
+            p->setFont(Theme::uiFont(20, QFont::DemiBold));
+            p->setPen(QColor(143, 181, 255));
             p->drawText(thumb, Qt::AlignCenter, QStringLiteral("T"));
+            QFont tf = Theme::uiFont(13, QFont::DemiBold);
+            p->setFont(tf);
             title = c.text.simplified();
         }
 
-        QFont f = opt.font;
-        f.setPixelSize(12);
+        const QFont f = Theme::uiFont(13, QFont::DemiBold);
         p->setFont(f);
-        p->setPen(QColor(234, 234, 234));
-        const QRect titleRect(thumb.right() + 10, r.top() + 7, r.width() - thumb.width() - 28, 20);
+        p->setPen(QColor(236, 240, 248));
+        const bool pinned = c.pinned;
+        const QRectF titleRect(thumb.right() + 13, r.top() + 11, r.width() - thumb.width() - (pinned ? 100 : 36), 21);
         p->drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter,
                     QFontMetrics(f).elidedText(title, Qt::ElideRight, titleRect.width()));
 
-        f.setPixelSize(10);
-        p->setFont(f);
-        p->setPen(QColor(139, 144, 150));
-        QString detail = c.time.toString(QStringLiteral("MM-dd HH:mm"));
-        if (c.pinned)
-            detail += QStringLiteral("    ★ 已固定");
-        p->drawText(QRect(titleRect.left(), titleRect.bottom() + 2, titleRect.width(), 16),
+        p->setFont(Theme::uiFont(11));
+        p->setPen(QColor(132, 144, 166));
+        const QString detail = c.time.toString(QStringLiteral("MM-dd HH:mm"));
+        p->drawText(QRectF(titleRect.left(), titleRect.bottom() + 3, titleRect.width(), 17),
                     Qt::AlignLeft | Qt::AlignVCenter, detail);
+        if (pinned) {
+            const QRectF pill(r.right() - 79, r.top() + 12, 65, 23);
+            p->setPen(QPen(QColor(96, 150, 255, 80), 1));
+            p->setBrush(QColor(76, 141, 255, 32));
+            p->drawRoundedRect(pill, 11.5, 11.5);
+            Icons::draw(*p, Icons::Id::StarFilled,
+                        QRectF(pill.left() + 8, pill.center().y() - 5.5, 11, 11),
+                        Theme::accentText(), 1.2);
+            p->setFont(Theme::uiFont(11, QFont::DemiBold));
+            p->setPen(QColor(160, 195, 255));
+            p->drawText(pill.adjusted(23, 0, -4, 0), Qt::AlignCenter, QStringLiteral("已固定"));
+        }
         p->restore();
     }
 
@@ -167,66 +184,95 @@ class ClipboardWindow : public QDialog {
 public:
     explicit ClipboardWindow(ClipboardManager* mgr, QWidget* parent = nullptr)
         : QDialog(parent), m_mgr(mgr) {
+        setObjectName(QStringLiteral("clipboardWindow"));
         setWindowTitle(QStringLiteral("SnipShot 剪贴板历史"));
         setWindowFlags(windowFlags() | Qt::WindowStaysOnTopHint);
-        resize(680, 700);
-        setStyleSheet(
-            "QDialog { background:#1b1b1e; }"
-            "QLabel { color:#e6e6e6; }"
-            "QLineEdit { background:#26262a; color:#eee; border:1px solid #333; "
-            "border-radius:5px; padding:5px 8px; }"
-            "QListWidget { background:transparent; border:none; outline:none; }"
-            "QListWidget::item { border:0; }"
-            "QListWidget::item:selected { background:#2b3a4a; border-radius:6px; }"
-            "QPushButton { background:#2a2a2e; color:#eee; border:none; padding:6px 12px; "
-            "border-radius:5px; }"
-            "QPushButton:hover { background:#3a3a40; }"
-            "QPushButton:disabled { color:#777; background:#232326; }"
-            "QTabBar::tab { background:transparent; color:#9aa0a6; padding:6px 14px; "
-            "border:none; }"
-            "QTabBar::tab:selected { color:#4db8ff; border-bottom:2px solid #4db8ff; }");
+        resize(780, 720);
+        setMinimumSize(700, 620);
+
+        auto* heading = new QHBoxLayout;
+        heading->setSpacing(11);
+        auto* logo = new QLabel;
+        logo->setFixedSize(32, 32);
+        logo->setPixmap(Icons::appLogo(32));
+        heading->addWidget(logo);
+        auto* headText = new QVBoxLayout;
+        headText->setSpacing(1);
+        auto* title = new QLabel(QStringLiteral("剪贴板历史"));
+        title->setObjectName(QStringLiteral("clipTitle"));
+        auto* subtitle = new QLabel(QStringLiteral("最近的文本与图片 · 仅保存在本机"));
+        subtitle->setObjectName(QStringLiteral("clipSub"));
+        headText->addWidget(title);
+        headText->addWidget(subtitle);
+        heading->addLayout(headText, 1);
 
         m_tabs = new QTabBar;
+        m_tabs->setObjectName(QStringLiteral("clipTabs"));
         m_tabs->addTab(QStringLiteral("当前"));
         m_tabs->addTab(QStringLiteral("固定"));
         m_tabs->setExpanding(false);
         m_tabs->setDrawBase(false);
+        m_tabs->setCursor(Qt::PointingHandCursor);
 
         auto* top = new QHBoxLayout;
+        top->setSpacing(10);
         top->addWidget(m_tabs);
-        top->addSpacing(8);
         m_search = new QLineEdit;
-        m_search->setPlaceholderText(QStringLiteral("搜索文本或图片…"));
+        m_search->setObjectName(QStringLiteral("clipSearch"));
+        m_search->setPlaceholderText(QStringLiteral("搜索文本或输入“图片”筛选…"));
+        m_search->setClearButtonEnabled(true);
+        m_search->addAction(Icons::icon(Icons::Id::Search, Theme::textMuted(), 17), QLineEdit::LeadingPosition);
         top->addWidget(m_search, 1);
         m_status = new QLabel;
-        m_status->setStyleSheet("QLabel { color:#888; font-size:11px; }");
+        m_status->setObjectName(QStringLiteral("clipStatus"));
         top->addWidget(m_status);
 
         m_list = new QListWidget;
-        m_list->setIconSize(QSize(72, 44));
-        m_list->setSpacing(2);
+        m_list->setObjectName(QStringLiteral("clipList"));
+        m_list->setSpacing(0);
+        m_list->setUniformItemSizes(true);
         m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         m_list->setItemDelegate(new ClipItemDelegate(mgr, m_list));
         m_list->setMouseTracking(true);
 
         auto* btns = new QHBoxLayout;
+        btns->setSpacing(8);
         m_copy = new QPushButton(QStringLiteral("复制"));
+        m_copy->setProperty("variant", "primary");
+        m_copy->setIcon(Icons::icon(Icons::Id::Copy, Qt::white, 15));
         m_pin = new QPushButton(QStringLiteral("固定"));
+        m_pin->setIcon(Icons::icon(Icons::Id::Star, Theme::textSecondary(), 15));
         m_del = new QPushButton(QStringLiteral("删除"));
+        m_del->setIcon(Icons::icon(Icons::Id::Trash, QColor(255, 145, 145), 15));
         m_clear = new QPushButton(QStringLiteral("清空未固定"));
+        m_clear->setProperty("variant", "danger");
         auto* close = new QPushButton(QStringLiteral("关闭"));
+        close->setProperty("variant", "ghost");
+        for (QPushButton* b : {m_copy, m_pin, m_del, m_clear, close}) {
+            b->setIconSize(QSize(15, 15));
+            b->setCursor(Qt::PointingHandCursor);
+        }
         btns->addWidget(m_copy);
         btns->addWidget(m_pin);
         btns->addWidget(m_del);
         btns->addWidget(m_clear);
         btns->addStretch();
+        auto* shortcutHint = new QLabel(QStringLiteral("↑↓ 选择 · Enter 粘贴 · Esc 关闭"));
+        shortcutHint->setObjectName(QStringLiteral("clipHint"));
+        btns->addWidget(shortcutHint);
         btns->addWidget(close);
 
         auto* lay = new QVBoxLayout(this);
-        lay->setContentsMargins(12, 10, 12, 12);
+        lay->setContentsMargins(22, 20, 22, 20);
+        lay->setSpacing(0);
+        lay->addLayout(heading);
+        lay->addSpacing(18);
         lay->addLayout(top);
+        lay->addSpacing(12);
         lay->addWidget(m_list, 1);
+        lay->addSpacing(14);
         lay->addLayout(btns);
+        setStyleSheet(Theme::clipboardStyleSheet());
 
         connect(m_tabs, &QTabBar::currentChanged, this, [this]() { refresh(); });
         connect(m_search, &QLineEdit::textChanged, this, [this]() { refresh(); });
@@ -366,16 +412,16 @@ private:
             return;
         QDialog dlg(this);
         dlg.setWindowTitle(QStringLiteral("图片预览"));
-        dlg.setStyleSheet("QDialog { background:#111; }");
+        dlg.setStyleSheet(QStringLiteral("QDialog { background:#0C0F17; }"));
         auto* label = new QLabel;
         label->setAlignment(Qt::AlignCenter);
         QScreen* s = screen();
         const QSize max = s ? s->availableGeometry().size() * 0.88 : QSize(1280, 800);
         label->setPixmap(pm.scaled(max, Qt::KeepAspectRatio, Qt::SmoothTransformation));
         auto* lay = new QVBoxLayout(&dlg);
-        lay->setContentsMargins(6, 6, 6, 6);
+        lay->setContentsMargins(12, 12, 12, 12);
         lay->addWidget(label);
-        dlg.resize(label->pixmap().size() + QSize(16, 16));
+        dlg.resize(label->pixmap().size() + QSize(28, 28));
         dlg.exec();
     }
 
@@ -404,7 +450,7 @@ private:
             return -1;
         };
         QMenu menu(this);
-        menu.addAction(QStringLiteral("复制"), this, [this, indexNow]() {
+        menu.addAction(Icons::icon(Icons::Id::Copy, Theme::textSecondary(), 16), QStringLiteral("复制"), this, [this, indexNow]() {
             const int i = indexNow();
             if (i < 0)
                 return;
@@ -423,17 +469,19 @@ private:
                     m_mgr->updateText(i, edited);
             });
         } else {
-            menu.addAction(QStringLiteral("查看大图…"), this,
+            menu.addAction(Icons::icon(Icons::Id::Eye, Theme::textSecondary(), 16), QStringLiteral("查看大图…"), this,
                            [this, imagePath]() { previewImage(imagePath); });
         }
-        menu.addAction(pinned ? QStringLiteral("取消固定") : QStringLiteral("固定"), this,
+        menu.addAction(Icons::icon(pinned ? Icons::Id::StarFilled : Icons::Id::Star,
+                                   pinned ? Theme::accentText() : Theme::textSecondary(), 16),
+                       pinned ? QStringLiteral("取消固定") : QStringLiteral("固定"), this,
                        [this, indexNow]() {
                            const int i = indexNow();
                            if (i >= 0)
                                m_mgr->togglePinned(i);
                        });
         menu.addSeparator();
-        menu.addAction(QStringLiteral("删除"), this, [this, indexNow]() {
+        menu.addAction(Icons::icon(Icons::Id::Trash, QColor(255, 145, 145), 16), QStringLiteral("删除"), this, [this, indexNow]() {
             const int i = indexNow();
             if (i >= 0)
                 m_mgr->removeItem(i);
@@ -445,7 +493,7 @@ private:
         Q_UNUSED(c);
         auto* item = new QListWidgetItem;
         item->setData(Qt::UserRole, index);
-        item->setSizeHint(QSize(0, 58));
+        item->setSizeHint(QSize(0, 68));
         m_list->addItem(item);
         return item;
     }
@@ -477,8 +525,11 @@ private:
             const auto& items = m_mgr->items();
             const bool pinned = idx >= 0 && idx < items.size() && items[idx].pinned;
             m_pin->setText(pinned ? QStringLiteral("取消固定") : QStringLiteral("固定"));
+            m_pin->setIcon(Icons::icon(pinned ? Icons::Id::StarFilled : Icons::Id::Star,
+                                      pinned ? Theme::accentText() : Theme::textSecondary(), 15));
         } else {
             m_pin->setText(QStringLiteral("固定"));
+            m_pin->setIcon(Icons::icon(Icons::Id::Star, Theme::textSecondary(), 15));
         }
     }
 

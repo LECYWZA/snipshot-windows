@@ -7,6 +7,7 @@
 class QCheckBox;
 class QComboBox;
 class QSpinBox;
+class QDoubleSpinBox;
 
 // 点击后直接按键盘组合录入，不接受手动打字
 class HotkeyEdit : public QLineEdit {
@@ -55,6 +56,9 @@ private:
     QLineEdit* m_base;
     QLineEdit* m_key;
     QLineEdit* m_model;
+    QDoubleSpinBox* m_temperature = nullptr;
+    QComboBox* m_thinking = nullptr;
+    QSpinBox* m_maxTokens = nullptr;
     QComboBox* m_translateTarget = nullptr;
     QLineEdit* m_dir;
     QLineEdit* m_recordDir;

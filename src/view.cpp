@@ -1,6 +1,8 @@
 #include "view.h"
 #include "session.h"
 #include "screenutil.h"
+#include "theme.h"
+#include "icons.h"
 
 #include <QPainter>
 #include <QMouseEvent>
@@ -9,6 +11,11 @@
 #include <QTextEdit>
 #include <QColorDialog>
 #include <QMenu>
+#include <QToolTip>
+#include <QToolButton>
+#include <QWidgetAction>
+#include <QGridLayout>
+#include <QLinearGradient>
 #include <QClipboard>
 #include <QApplication>
 #include <QScreen>
@@ -17,21 +24,71 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QPainterPath>
 #include <cmath>
+#include <functional>
 
-static const QColor kAccent(0, 160, 255);
-static const QColor kBtnBg(40, 40, 40, 235);
-static const QColor kBtnSel(0, 120, 215);
+static const QColor kAccent(96, 150, 255);
 static const QStringList kToolNames{
     QStringLiteral("移动"), QStringLiteral("矩形"), QStringLiteral("椭圆"), QStringLiteral("箭头"),
-    QStringLiteral("画笔"), QStringLiteral("马赛克"), QStringLiteral("文字"), QStringLiteral("取色"),
-    QStringLiteral("颜色"), QStringLiteral("－"), QStringLiteral("＋"),
-    QStringLiteral("B"), QStringLiteral("I"), QStringLiteral("A")
+    QStringLiteral("画笔"), QStringLiteral("马赛克 / 纯色遮盖"), QStringLiteral("文字"), QStringLiteral("取色"),
+    QStringLiteral("颜色"), QStringLiteral("减小粗细"), QStringLiteral("增大粗细"),
+    QStringLiteral("粗体 (Ctrl+B)"), QStringLiteral("斜体 (Ctrl+I)"), QStringLiteral("文字描边开关"),
+    QStringLiteral("马赛克样式"), QStringLiteral("文字描边颜色"),
+    QStringLiteral("减小描边粗细"), QStringLiteral("增大描边粗细")
 };
 static const QStringList kActionNames{
     QStringLiteral("保存"), QStringLiteral("复制"), QStringLiteral("贴图"),
-    QStringLiteral("翻译"), QStringLiteral("OCR"), QStringLiteral("撤销")
+    QStringLiteral("翻译"), QStringLiteral("OCR"), QStringLiteral("撤销"),
+    QStringLiteral("保存 (Enter)"), QStringLiteral("复制 (Ctrl+C)"), QStringLiteral("贴图 (F2)"),
+    QStringLiteral("翻译"), QStringLiteral("提取文字"), QStringLiteral("撤销 (Ctrl+Z)")
 };
+
+namespace {
+constexpr int kShadow = 6;
+constexpr int kPadX = 7;
+constexpr int kSurfaceH = 40;
+constexpr int kButtonH = 34;
+constexpr int kToolbarGap = 6;
+
+struct ToolSlot {
+    int index;
+    int width;
+    int gapBefore;
+};
+
+QList<ToolSlot> toolbarSlots(bool tools, const std::function<bool(int)>& visible)
+{
+    if (!tools) {
+        return {
+            {0, 78, 0}, {1, 66, 2}, {2, 66, 2},
+            {3, 76, 9}, {4, 64, 2}, {5, 36, 9}
+        };
+    }
+    const int widths[18] = {36, 36, 36, 36, 36, 36, 36, 36, 38, 28, 28, 32, 32, 32, 38, 32, 28, 28};
+    const int gaps[18] = {0, 9, 2, 2, 2, 2, 2, 9, 9, 8, 28, 9, 2, 2, 9, 9, 8, 28};
+    QList<ToolSlot> out;
+    for (int i = 0; i < 18; ++i) {
+        if (!visible(i))
+            continue;
+        out.append({i, widths[i], gaps[i]});
+    }
+    return out;
+}
+
+int slotsWidth(const QList<ToolSlot>& specs)
+{
+    int w = 0;
+    bool first = true;
+    for (const ToolSlot& s : specs) {
+        if (!first)
+            w += s.gapBefore;
+        w += s.width;
+        first = false;
+    }
+    return w;
+}
+}
 
 OverlayView::OverlayView(CaptureSession* session, QScreen* screen, QWidget* parent)
     : QWidget(parent), m_session(session), m_screen(screen) {
@@ -196,17 +253,93 @@ void OverlayView::updateHover(const QPoint& local) {
         return;
     m_hoverToolIdx = t;
     m_hoverActionIdx = a;
+    if (t >= 0) {
+        QString tip = kToolNames.value(t);
+        if (t == 14)
+            tip = m_session->mosaicSolid()
+                      ? QStringLiteral("当前：纯色遮盖 · 不透明覆盖（点击切回像素化马赛克）")
+                      : QStringLiteral("当前：像素化马赛克（点击切换为纯色遮盖）");
+        QToolTip::showText(QCursor::pos(), tip, this, QRect(), 2500);
+    }
+    else if (a >= 0)
+        QToolTip::showText(QCursor::pos(), kActionNames.value(6 + a), this, QRect(), 2500);
+    else
+        QToolTip::hideText();
     const QRect scr = m_session->screenRect(m_screen);
     update(toolbarRect(true).translated(-scr.topLeft()));
     update(toolbarRect(false).translated(-scr.topLeft()));
 }
 
+bool OverlayView::toolIndexVisible(int idx) const
+{
+    if (!m_session || idx < 0 || idx > 17)
+        return false;
+    if (idx < 8)
+        return true;
+    if (m_session->pickerActive())
+        return false;
+    const CaptureSession::Tool tool = m_session->tool();
+    if (idx <= 10) {
+        if (tool == CaptureSession::Move)
+            return false;
+        // 像素化马赛克只取画面颜色；切到纯色遮盖后才显示颜色选择。
+        // 纯色是整块不透明填充，不需要粗细按钮；马赛克覆盖范围由拖拽矩形决定。
+        if (tool == CaptureSession::Mosaic) {
+            if (idx == 8)
+                return m_session->mosaicSolid();
+            return false;
+        }
+        return true;
+    }
+    const CaptureSession::Ann* sel = m_session->selectedAnn();
+    const bool textContext = tool == CaptureSession::Text || m_session->editingText()
+                             || (sel && sel->tool == CaptureSession::Text);
+    if (idx <= 13)
+        return textContext;
+    if (idx == 14)
+        return tool == CaptureSession::Mosaic;
+    return textContext && m_session->textOutline();
+}
+
+QSize OverlayView::toolbarSize(bool tools) const
+{
+    std::function<bool(int)> visible = [this](int i) { return toolIndexVisible(i); };
+    if (tools) {
+        return QSize(slotsWidth(toolbarSlots(true, visible)) + 2 * (kShadow + kPadX),
+                     kSurfaceH + 2 * kShadow);
+    }
+    return QSize(slotsWidth(toolbarSlots(false, visible)) + 2 * (kShadow + kPadX),
+                 kSurfaceH + 2 * kShadow);
+}
+
+QList<QRect> OverlayView::toolbarButtonRects(bool tools) const
+{
+    QList<QRect> rects;
+    const int count = tools ? 18 : 6;
+    for (int i = 0; i < count; ++i)
+        rects.append(QRect());
+    if (!m_session)
+        return rects;
+    std::function<bool(int)> visible = [this](int i) { return toolIndexVisible(i); };
+    const QList<ToolSlot> specs = toolbarSlots(tools, visible);
+    const QRect tb = toolbarRect(tools);
+    int x = tb.left() + kShadow + kPadX;
+    const int y = tb.top() + kShadow + (kSurfaceH - kButtonH) / 2;
+    bool first = true;
+    for (const ToolSlot& s : specs) {
+        if (!first)
+            x += s.gapBefore;
+        rects[s.index] = QRect(x, y, s.width, kButtonH);
+        x += s.width;
+        first = false;
+    }
+    return rects;
+}
+
 QRect OverlayView::toolbarRectFor(const QRect& sel, bool tools) const {
     const QRect scr = m_session->screenRect(m_screen);
-    const int bw = 52, bh = 28, gap = 4;
-    const int n = tools ? kToolNames.size() : kActionNames.size();
-    const int w = n * (bw + gap) + gap;
-    const int h = bh + gap * 2;
+    const QSize sz = toolbarSize(tools);
+    const int w = sz.width(), h = sz.height(), gap = kToolbarGap;
     auto place = [&](int width, int y) {
         int x = sel.right() - width + 1;
         if (x + width - 1 > scr.right())
@@ -223,7 +356,7 @@ QRect OverlayView::toolbarRectFor(const QRect& sel, bool tools) const {
         // 优先放在选区上方；上方放不下时改放到选区下方；都不行才贴进选区内。
         int y = sel.top() - h - gap;
         if (y < scr.top()) {
-            y = sel.bottom() + gap;
+            y = sel.bottom() + gap + 1;
             if (y + h - 1 > scr.bottom())
                 y = sel.top() + gap;
         }
@@ -234,7 +367,7 @@ QRect OverlayView::toolbarRectFor(const QRect& sel, bool tools) const {
     const QRect tool = toolbarRectFor(sel, true);
     const bool toolAbove = tool.bottom() < sel.top();
     const bool toolBelow = tool.top() > sel.bottom();
-    int y = toolBelow ? tool.bottom() + 1 + gap : sel.bottom() + gap;
+    int y = toolBelow ? tool.bottom() + gap + 1 : sel.bottom() + gap + 1;
     if (y + h - 1 > scr.bottom()) {
         if (toolAbove) {
             const int stacked = tool.top() - gap - h;
@@ -248,15 +381,10 @@ QRect OverlayView::toolbarRectFor(const QRect& sel, bool tools) const {
 
 int OverlayView::toolbarHit(const QPoint& local, bool tools) const {
     const QPoint g = toGlobal(local);
-    const QRect tb = toolbarRect(tools);
-    if (!tb.contains(g))
-        return -1;
-    const int bw = 52, bh = 28, gap = 4;
-    int x = tb.left() + gap;
-    for (int i = 0; i < (tools ? kToolNames.size() : kActionNames.size()); ++i) {
-        if (QRect(x, tb.top() + gap, bw, bh).contains(g))
+    const QList<QRect> rects = toolbarButtonRects(tools);
+    for (int i = 0; i < rects.size(); ++i) {
+        if (!rects.at(i).isNull() && rects.at(i).contains(g))
             return i;
-        x += bw + gap;
     }
     return -1;
 }
@@ -302,6 +430,18 @@ void OverlayView::toolbarClick(int idx, bool tools) {
     case 13:
         m_session->toggleTextOutline();
         break;
+    case 14:
+        m_session->setMosaicSolid(!m_session->mosaicSolid());
+        break;
+    case 15:
+        showColorMenu(true);
+        break;
+    case 16:
+        m_session->setOutlineWidth(m_session->textOutlineWidth() - 0.5);
+        break;
+    case 17:
+        m_session->setOutlineWidth(m_session->textOutlineWidth() + 0.5);
+        break;
     default:
         break;
     }
@@ -309,41 +449,115 @@ void OverlayView::toolbarClick(int idx, bool tools) {
         updateCursorAt(QCursor::pos());
 }
 
-void OverlayView::showColorMenu() {
+void OverlayView::showColorMenu(bool outline) {
     QMenu menu(this);
     const QColor presets[] = {
-        QColor(255, 60, 60), QColor(255, 180, 0), QColor(255, 255, 0),
-        QColor(60, 220, 100), QColor(0, 180, 255), QColor(180, 100, 255),
-        QColor(255, 255, 255), QColor(0, 0, 0)
+        QColor("#FF5D6C"), QColor("#FF9F43"), QColor("#FFD166"), QColor("#2ED3A0"), QColor("#36C5F0"),
+        QColor("#4C8DFF"), QColor("#A78BFA"), QColor("#F472B6"), QColor("#F8FAFC"), QColor("#1F2430")
     };
+    auto* paletteWidget = new QWidget(&menu);
+    paletteWidget->setAttribute(Qt::WA_TranslucentBackground);
+    auto* grid = new QGridLayout(paletteWidget);
+    grid->setContentsMargins(10, 8, 10, 8);
+    grid->setHorizontalSpacing(8);
+    grid->setVerticalSpacing(8);
+    int col = 0, row = 0;
     for (const QColor& c : presets) {
-        QPixmap pm(18, 18);
-        pm.fill(c);
-        QAction* a = menu.addAction(QIcon(pm), c.name(QColor::HexRgb));
-        connect(a, &QAction::triggered, this, [this, c]() { m_session->setColor(c); });
+        auto* btn = new QToolButton(paletteWidget);
+        btn->setFixedSize(30, 30);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setToolTip(c.name(QColor::HexRgb));
+        btn->setStyleSheet(QStringLiteral(
+                               "QToolButton { background: %1; border: 1px solid rgba(255,255,255,60); border-radius: 8px; }"
+                               "QToolButton:hover { border: 2px solid #FFFFFF; }"
+                               "QToolButton:pressed { border: 2px solid #4C8DFF; }")
+                               .arg(c.name(QColor::HexRgb)));
+        connect(btn, &QToolButton::clicked, &menu, [this, &menu, c, outline]() {
+            if (outline)
+                m_session->setTextOutlineColor(c);
+            else
+                m_session->setColor(c);
+            menu.close();
+        });
+        grid->addWidget(btn, row, col);
+        if (++col == 5) {
+            col = 0;
+            ++row;
+        }
     }
+    auto* paletteAction = new QWidgetAction(&menu);
+    paletteAction->setDefaultWidget(paletteWidget);
+    menu.addAction(paletteAction);
     menu.addSeparator();
-    QAction* custom = menu.addAction(QStringLiteral("自定义…"));
-    connect(custom, &QAction::triggered, this, [this]() {
-        const QColor c = QColorDialog::getColor(m_session->color(), this,
-                                                QStringLiteral("选择颜色"),
+    QAction* custom = menu.addAction(Icons::icon(Icons::Id::Picker, Theme::accentText(), 16),
+                                     outline ? QStringLiteral("自定义描边颜色…") : QStringLiteral("自定义颜色…"));
+    connect(custom, &QAction::triggered, this, [this, outline]() {
+        const QColor c = QColorDialog::getColor(outline ? m_session->textOutlineColor() : m_session->color(), this,
+                                                outline ? QStringLiteral("选择描边颜色") : QStringLiteral("选择颜色"),
                                                 QColorDialog::ShowAlphaChannel);
-        if (c.isValid())
-            m_session->setColor(c);
+        if (c.isValid()) {
+            if (outline)
+                m_session->setTextOutlineColor(c);
+            else
+                m_session->setColor(c);
+        }
     });
     menu.exec(QCursor::pos());
 }
 
 void OverlayView::drawToolbar(QPainter& p, bool tools) {
-    const QRect tb = toolbarRect(tools);
-    p.fillRect(tb, kBtnBg);
-    p.setPen(QPen(QColor(90, 90, 90), 1));
-    p.drawRect(tb);
-    const int bw = 52, bh = 28, gap = 4;
-    int x = tb.left() + gap;
-    const QStringList& names = tools ? kToolNames : kActionNames;
-    for (int i = 0; i < names.size(); ++i) {
-        const QRect r(x, tb.top() + gap, bw, bh);
+    const QRect outer = toolbarRect(tools);
+    const QList<QRect> rects = toolbarButtonRects(tools);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF surface = QRectF(outer).adjusted(kShadow, kShadow, -kShadow, -kShadow);
+
+    // 轻量投影与带细微高光的深色磨砂面板。
+    p.setPen(Qt::NoPen);
+    for (int i = 3; i >= 1; --i) {
+        p.setBrush(QColor(0, 0, 0, 18 + i * 5));
+        p.drawRoundedRect(surface.adjusted(-i * 0.6, 1.0 + i * 0.4, i * 0.6, 1.0 + i * 0.6),
+                          12 + i, 12 + i);
+    }
+    QLinearGradient panel(surface.topLeft(), surface.bottomLeft());
+    panel.setColorAt(0.0, QColor(33, 37, 51, 248));
+    panel.setColorAt(0.55, QColor(27, 31, 43, 248));
+    panel.setColorAt(1.0, QColor(21, 24, 35, 248));
+    p.setBrush(panel);
+    p.setPen(QPen(QColor(255, 255, 255, 30), 1));
+    p.drawRoundedRect(surface.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
+
+    // 相邻可见按钮之间留出 9px 分组间距时画细分隔线，隐藏按钮不会留下空槽。
+    int previousVisible = -1;
+    for (int i = 0; i < rects.size(); ++i) {
+        if (rects.at(i).isNull())
+            continue;
+        if (previousVisible >= 0) {
+            const int gap = rects.at(i).left() - rects.at(previousVisible).right() - 1;
+            if (gap >= 8 && gap <= 10) {
+                const qreal x = (rects.at(previousVisible).right() + rects.at(i).left()) / 2.0;
+                p.setPen(QPen(QColor(255, 255, 255, 24), 1));
+                p.drawLine(QPointF(x + 0.5, surface.top() + 11), QPointF(x + 0.5, surface.bottom() - 11));
+            }
+        }
+        previousVisible = i;
+    }
+
+    const Icons::Id toolIcons[8] = {
+        Icons::Id::Move, Icons::Id::Rect, Icons::Id::Ellipse, Icons::Id::Arrow,
+        Icons::Id::Pen, Icons::Id::Mosaic, Icons::Id::Text, Icons::Id::Picker
+    };
+    const Icons::Id actionIcons[6] = {
+        Icons::Id::Save, Icons::Id::Copy, Icons::Id::Pin,
+        Icons::Id::Translate, Icons::Id::Ocr, Icons::Id::Undo
+    };
+    for (int i = 0; i < rects.size(); ++i) {
+        const QRect r = rects.at(i);
+        if (r.isNull())
+            continue;
+        const QRectF br = QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5);
+        const bool hovered = tools ? (i == m_hoverToolIdx) : (i == m_hoverActionIdx);
+        const bool pressed = tools ? (i == m_pressedToolIdx) : (i == m_pressedActionIdx);
         bool active = false;
         if (tools) {
             if (i <= 6)
@@ -356,33 +570,117 @@ void OverlayView::drawToolbar(QPainter& p, bool tools) {
                 active = m_session->textItalic();
             else if (i == 13)
                 active = m_session->textOutline();
+            else if (i == 14)
+                active = m_session->mosaicSolid();
         }
-        const bool hovered = tools ? (i == m_hoverToolIdx) : (i == m_hoverActionIdx);
-        const bool pressed = tools ? (i == m_pressedToolIdx) : (i == m_pressedActionIdx);
-        const QColor bg = active   ? kBtnSel
-                          : pressed ? QColor(0, 110, 190)
-                          : hovered ? QColor(0, 160, 255, 190)
-                                    : QColor(60, 60, 60);
-        p.setPen(Qt::NoPen);
-        p.setBrush(bg);
-        p.drawRoundedRect(r.adjusted(0, 0, -1, -1), 4, 4);
-        if (tools && i == 8) {
-            p.fillRect(r.adjusted(6, 6, -6, -6), m_session->color());
-            p.setPen(QPen(Qt::white, 1));
-            p.drawRect(r.adjusted(6, 6, -6, -6));
+
+        QColor bg(Qt::transparent), border(Qt::transparent), fg(190, 198, 216);
+        if (tools) {
+            if (active) {
+                bg = QColor(76, 141, 255, 54);
+                border = QColor(107, 160, 255, 120);
+                fg = QColor(168, 200, 255);
+            } else if (pressed) {
+                bg = QColor(255, 255, 255, 30);
+                border = QColor(255, 255, 255, 30);
+                fg = Qt::white;
+            } else if (hovered) {
+                bg = QColor(255, 255, 255, 18);
+                border = QColor(255, 255, 255, 24);
+                fg = Theme::text();
+            }
+        } else if (i == 0) {
+            bg = pressed ? QColor(61, 121, 230) : hovered ? QColor(103, 160, 255) : QColor(76, 141, 255);
+            border = QColor(127, 176, 255);
+            fg = Qt::white;
         } else {
-            p.setPen(Qt::white);
-            QFont f = p.font();
-            f.setPixelSize(12);
-            if (tools && i == 11)
-                f.setBold(true);
-            if (tools && i == 12)
-                f.setItalic(true);
-            p.setFont(f);
-            p.drawText(r, Qt::AlignCenter, names[i]);
+            if (pressed) {
+                bg = QColor(255, 255, 255, 30);
+                border = QColor(255, 255, 255, 30);
+            } else if (hovered) {
+                bg = QColor(255, 255, 255, 18);
+                border = QColor(255, 255, 255, 24);
+            }
+            fg = (i == 3 || i == 4) ? QColor(160, 195, 255) : (i == 5 ? Theme::textSecondary() : QColor(214, 221, 235));
+            if (hovered || pressed)
+                fg = Theme::text();
         }
-        x += bw + gap;
+        if (bg.alpha() > 0) {
+            p.setBrush(bg);
+            p.setPen(border.alpha() > 0 ? QPen(border, 1) : Qt::NoPen);
+            p.drawRoundedRect(br, 8, 8);
+        }
+
+        if (tools && i < 8) {
+            Icons::draw(p, toolIcons[i], QRectF(r.center().x() - 9.0, r.center().y() - 9.0, 18, 18), fg, 1.7);
+        } else if (tools && i == 8) {
+            const QRectF sw(r.center().x() - 9.0, r.center().y() - 9.0, 18, 18);
+            p.setBrush(m_session->color());
+            p.setPen(QPen(QColor(255, 255, 255, 86), 1));
+            p.drawRoundedRect(sw, 5, 5);
+        } else if (tools && (i == 9 || i == 10)) {
+            Icons::draw(p, i == 9 ? Icons::Id::Minus : Icons::Id::Plus,
+                        QRectF(r.center().x() - 8.0, r.center().y() - 8.0, 16, 16), fg, 1.9);
+        } else if (tools && i == 14) {
+            Icons::draw(p, Icons::Id::Mosaic,
+                        QRectF(r.center().x() - 9.0, r.center().y() - 9.0, 18, 18), fg, 1.7);
+            if (m_session->mosaicSolid()) {
+                p.setPen(QPen(QColor(255, 255, 255, 150), 1));
+                p.setBrush(m_session->color());
+                p.drawRoundedRect(QRectF(r.right() - 11.0, r.bottom() - 11.0, 7, 7), 1.6, 1.6);
+            }
+        } else if (tools && i == 15) {
+            const QRectF sw(r.center().x() - 9.0, r.center().y() - 9.0, 18, 18);
+            p.setBrush(QColor(22, 27, 40));
+            p.setPen(QPen(m_session->textOutlineColor(), qBound(2.0, m_session->textOutlineWidth(), 4.5)));
+            p.drawRoundedRect(sw.adjusted(1, 1, -1, -1), 4.5, 4.5);
+        } else if (tools && (i == 16 || i == 17)) {
+            Icons::draw(p, i == 16 ? Icons::Id::Minus : Icons::Id::Plus,
+                        QRectF(r.center().x() - 8.0, r.center().y() - 8.0, 16, 16), fg, 1.9);
+        } else if (tools && i >= 11 && i <= 13) {
+            QFont f = Theme::uiFont(15, i == 11 ? QFont::Bold : QFont::Normal);
+            f.setItalic(i == 12);
+            p.setFont(f);
+            p.setPen(fg);
+            p.drawText(QRectF(r), Qt::AlignCenter, i == 11 ? QStringLiteral("B")
+                                                    : i == 12 ? QStringLiteral("I")
+                                                              : QStringLiteral("A"));
+        } else {
+            QFont f = Theme::uiFont(12, i == 0 ? QFont::DemiBold : QFont::Normal);
+            p.setFont(f);
+            const QFontMetrics fm(f);
+            const QString label = kActionNames.value(i);
+            if (i == 5) {
+                Icons::draw(p, actionIcons[i], QRectF(r.center().x() - 8.5, r.center().y() - 8.5, 17, 17), fg, 1.7);
+            } else {
+                const int iconW = 16;
+                const int gap = 5;
+                const int total = iconW + gap + fm.horizontalAdvance(label);
+                const int sx = r.left() + (r.width() - total) / 2;
+                Icons::draw(p, actionIcons[i],
+                            QRectF(sx, r.center().y() - 8.0, iconW, iconW), fg, 1.65);
+                p.setPen(fg);
+                p.drawText(QRectF(sx + iconW + gap, r.top(), total - iconW - gap + 2, r.height()),
+                           Qt::AlignLeft | Qt::AlignVCenter, label);
+            }
+        }
     }
+    // 粗细数值显示在 − / + 两个按钮之间。
+    if (tools && rects.size() > 10 && !rects.at(9).isNull() && !rects.at(10).isNull()) {
+        const QRect valueRect(rects.at(9).right() + 1, rects.at(9).top(),
+                             rects.at(10).left() - rects.at(9).right() - 1, rects.at(9).height());
+        p.setFont(Theme::uiFont(12, QFont::DemiBold));
+        p.setPen(Theme::textSecondary());
+        p.drawText(valueRect, Qt::AlignCenter, QString::number(qRound(m_session->width())));
+    }
+    if (tools && rects.size() > 17 && !rects.at(16).isNull() && !rects.at(17).isNull()) {
+        const QRect valueRect(rects.at(16).right() + 1, rects.at(16).top(),
+                             rects.at(17).left() - rects.at(16).right() - 1, rects.at(16).height());
+        p.setFont(Theme::uiFont(11, QFont::DemiBold));
+        p.setPen(Theme::textSecondary());
+        p.drawText(valueRect, Qt::AlignCenter, QString::number(m_session->textOutlineWidth(), 'f', 1));
+    }
+    p.restore();
 }
 
 void OverlayView::drawPicker(QPainter& p) {
@@ -390,30 +688,49 @@ void OverlayView::drawPicker(QPainter& p) {
     const QColor c = m_session->colorAt(g);
     if (!c.isValid())
         return;
-    QRect panel(g.x() + 18, g.y() + 18, 210, 64);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    // 取色环
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(10, 12, 18, 190), 3));
+    p.drawEllipse(QPointF(g), 9.5, 9.5);
+    p.setPen(QPen(QColor(255, 255, 255, 235), 1.4));
+    p.drawEllipse(QPointF(g), 9.5, 9.5);
+    p.drawLine(QPointF(g.x() - 3, g.y()), QPointF(g.x() + 3, g.y()));
+    p.drawLine(QPointF(g.x(), g.y() - 3), QPointF(g.x(), g.y() + 3));
+
+    const QSize panelSize(230, 88);
+    QRect panel(g.x() + 20, g.y() + 20, panelSize.width(), panelSize.height());
     const QRect scr = m_session->screenRect(m_screen);
     if (panel.right() > scr.right())
-        panel.moveRight(g.x() - 18);
+        panel.moveRight(g.x() - 20);
     if (panel.bottom() > scr.bottom())
-        panel.moveBottom(g.y() - 18);
-    p.fillRect(panel, QColor(0, 0, 0, 210));
-    p.setPen(QPen(kAccent, 1));
-    p.drawRect(panel);
-    QRect sw(panel.left() + 8, panel.top() + 8, 48, 48);
-    p.fillRect(sw, c);
-    p.setPen(QPen(Qt::white, 1));
-    p.drawRect(sw);
-    QFont f = p.font();
-    f.setPixelSize(12);
-    p.setFont(f);
-    p.setPen(Qt::white);
-    p.drawText(QRect(panel.left() + 64, panel.top() + 8, 140, 20), Qt::AlignLeft | Qt::AlignVCenter,
-               c.name(QColor::HexRgb));
-    p.drawText(QRect(panel.left() + 64, panel.top() + 30, 140, 20), Qt::AlignLeft | Qt::AlignVCenter,
-               QString("rgba(%1,%2,%3,%4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha()));
-    p.setPen(QColor(180, 180, 180));
-    p.drawText(QRect(panel.left() + 8, panel.top() + 58, 194, 16), Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("点击复制 • Esc 退出"));
+        panel.moveBottom(g.y() - 20);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 72));
+    p.drawRoundedRect(QRectF(panel).translated(0, 3).adjusted(-2, -2, 2, 2), 14, 14);
+    p.setBrush(QColor(23, 27, 39, 248));
+    p.setPen(QPen(QColor(255, 255, 255, 32), 1));
+    p.drawRoundedRect(QRectF(panel).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
+    const QRectF sw(panel.left() + 12, panel.top() + 12, 48, 48);
+    p.setBrush(c);
+    p.setPen(QPen(QColor(255, 255, 255, 95), 1));
+    p.drawRoundedRect(sw, 8, 8);
+    p.setFont(Theme::uiFont(14, QFont::DemiBold));
+    p.setPen(Theme::text());
+    p.drawText(QRectF(panel.left() + 72, panel.top() + 12, 146, 23), Qt::AlignLeft | Qt::AlignVCenter,
+               c.name(QColor::HexRgb).toUpper());
+    p.setFont(Theme::uiFont(11));
+    p.setPen(Theme::textMuted());
+    p.drawText(QRectF(panel.left() + 72, panel.top() + 35, 150, 20), Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("RGBA  %1, %2, %3, %4").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha()));
+    p.setPen(QPen(QColor(255, 255, 255, 20), 1));
+    p.drawLine(QPointF(panel.left() + 12, panel.top() + 67.5), QPointF(panel.right() - 12, panel.top() + 67.5));
+    p.setFont(Theme::uiFont(11));
+    p.setPen(Theme::textSecondary());
+    p.drawText(QRectF(panel.left() + 12, panel.top() + 69, 206, 16), Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("单击复制色值  ·  Esc 退出"));
+    p.restore();
 }
 
 void OverlayView::drawResultHint(QPainter& p) {
@@ -421,14 +738,20 @@ void OverlayView::drawResultHint(QPainter& p) {
     if (sel.isEmpty())
         return;
     const QString hint = QStringLiteral("Ctrl+C 复制 • Esc 关闭");
-    QFont f = p.font();
-    f.setPixelSize(12);
-    p.setFont(f);
-    QRect r(sel.left(), sel.top() - 24, 260, 20);
+    const QFont f = Theme::uiFont(12);
+    const QFontMetrics fm(f);
+    QRect r(sel.left(), sel.top() - 34, fm.horizontalAdvance(hint) + 24, 26);
     if (r.top() < m_session->screenRect(m_screen).top())
-        r.moveTop(sel.top() + 4);
-    p.setPen(Qt::white);
-    p.drawText(r, Qt::AlignLeft | Qt::AlignVCenter, hint);
+        r.moveTop(sel.top() + 8);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(255, 255, 255, 28), 1));
+    p.setBrush(QColor(23, 27, 39, 238));
+    p.drawRoundedRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9);
+    p.setFont(f);
+    p.setPen(Theme::textSecondary());
+    p.drawText(r, Qt::AlignCenter, hint);
+    p.restore();
 }
 
 void OverlayView::onSessionChanged() {
@@ -503,11 +826,30 @@ void OverlayView::paintEvent(QPaintEvent* ev) {
     if (m_session->processing()) {
         const QRect sel = m_session->selection();
         if (!sel.isEmpty()) {
-            q.fillRect(QRect(sel.center() - QPoint(70, 20), QSize(140, 40)), QColor(0, 0, 0, 180));
-            q.setPen(Qt::white);
-            q.drawText(QRect(sel.center() - QPoint(70, 20), QSize(140, 40)), Qt::AlignCenter,
-                       m_session->mode() == CaptureSession::Translate ? QStringLiteral("翻译中…")
-                                                                    : QStringLiteral("识别中…"));
+            const QString label = m_session->mode() == CaptureSession::Translate
+                                      ? QStringLiteral("正在翻译…")
+                                      : QStringLiteral("正在识别…");
+            q.save();
+            q.setRenderHint(QPainter::Antialiasing, true);
+            const QFont f = Theme::uiFont(13, QFont::DemiBold);
+            const int textW = QFontMetrics(f).horizontalAdvance(label);
+            const int pillW = qMax(140, textW + 66);
+            const QRectF pill(sel.center().x() - pillW / 2.0, sel.center().y() - 19.0, pillW, 38);
+            q.setPen(Qt::NoPen);
+            q.setBrush(QColor(0, 0, 0, 86));
+            q.drawRoundedRect(pill.translated(0, 3).adjusted(-1, -1, 1, 1), 20, 20);
+            q.setBrush(QColor(23, 27, 39, 246));
+            q.setPen(QPen(QColor(107, 160, 255, 110), 1));
+            q.drawRoundedRect(pill, 19, 19);
+            const QPointF dot(pill.left() + 23, pill.center().y());
+            q.setPen(QPen(QColor(76, 141, 255, 95), 3, Qt::SolidLine, Qt::RoundCap));
+            q.drawArc(QRectF(dot.x() - 7, dot.y() - 7, 14, 14), 35 * 16, 270 * 16);
+            q.setPen(QPen(QColor(160, 196, 255), 3, Qt::SolidLine, Qt::RoundCap));
+            q.drawArc(QRectF(dot.x() - 7, dot.y() - 7, 14, 14), 35 * 16, 80 * 16);
+            q.setFont(f);
+            q.setPen(Theme::text());
+            q.drawText(pill.adjusted(38, 0, -8, 0), Qt::AlignCenter, label);
+            q.restore();
         }
     }
     const qint64 ms = timer.elapsed();
@@ -860,7 +1202,7 @@ void OverlayView::syncEditor() {
         f.setItalic(ann->italic);
     }
     m_editor->setFont(f);
-    const QColor c = ann ? ann->color : QColor(255, 60, 60);
+    const QColor c = ann ? ann->color : QColor(255, 93, 108);
     m_editor->setStyleSheet(QString("QTextEdit { background: rgba(0,0,0,0); border: 1px dashed rgba(0,190,255,180); color: %1; }")
                                 .arg(c.name(QColor::HexRgb)));
     QRect local = g.translated(-scr.topLeft()).adjusted(6, 6, -6, -6);

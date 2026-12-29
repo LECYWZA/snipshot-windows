@@ -65,6 +65,8 @@ static void snipLog(QtMsgType type, const QMessageLogContext&, const QString& ms
 #include "screenutil.h"
 #include "clipboard.h"
 #include "recorder.h"
+#include "theme.h"
+#include "icons.h"
 
 class App : public QObject {
     Q_OBJECT
@@ -123,17 +125,7 @@ private:
 void App::init(const QStringList& args) {
     // 托盘
     m_tray = new QSystemTrayIcon(this);
-    QIcon icon = QIcon::fromTheme("camera-photo");
-    if (icon.isNull()) {
-        QPixmap pm(32, 32);
-        pm.fill(Qt::transparent);
-        QPainter p(&pm);
-        p.setPen(QPen(QColor(0, 160, 255), 3));
-        p.drawRect(4, 4, 24, 24);
-        p.end();
-        icon = QIcon(pm);
-    }
-    m_tray->setIcon(icon);
+    m_tray->setIcon(Icons::appIcon());
     m_tray->setToolTip(QStringLiteral("SnipShot（截图 / 贴图 / 翻译 / 文字提取）"));
 
     m_clipboard = new ClipboardManager(this);
@@ -506,7 +498,7 @@ void App::showPinWithOcr(const QImage& img, const QRect& rect, bool translateMod
             return;
         if (lines.isEmpty()) {
             guard->setMessage(err.isEmpty() ? QStringLiteral("未识别到文字")
-                                            : QStringLiteral("识别失败：") + err.left(60));
+                                            : QStringLiteral("识别失败：") + err.left(240));
             return;
         }
         guard->setSourceLines(lines);
@@ -781,6 +773,9 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("LECYWZA"));
     app.setApplicationName(QStringLiteral("SnipShot"));
+    app.setWindowIcon(Icons::appIcon());
+    app.setFont(Theme::uiFont(13));
+    app.setStyleSheet(Theme::appStyleSheet());
     app.setQuitOnLastWindowClosed(false);
 
     const QStringList args = QCoreApplication::arguments().mid(1);

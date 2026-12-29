@@ -37,6 +37,9 @@ protected:
 private:
     QPoint toGlobal(const QPoint& local) const;
     bool toolbarShown() const;
+    bool toolIndexVisible(int idx) const;
+    QSize toolbarSize(bool tools) const;
+    QList<QRect> toolbarButtonRects(bool tools) const;
     QRect toolbarRect(bool tools) const;
     QRect toolbarRectFor(const QRect& selection, bool tools) const;
     int toolbarHit(const QPoint& local, bool tools) const;
@@ -44,7 +47,7 @@ private:
     void drawToolbar(QPainter& p, bool tools);
     void drawPicker(QPainter& p);
     void drawResultHint(QPainter& p);
-    void showColorMenu();
+    void showColorMenu(bool outline = false);
     void syncEditor();
     void commitEditor();
     void destroyEditor();
