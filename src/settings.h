@@ -10,7 +10,9 @@ struct Settings {
     QString model    = "gpt-4o-mini";
     double  temperature = 0.30;                      // 0~2，越低越稳定
     QString thinkingMode = "auto";                   // auto / on / off（按模型族自动映射参数）
-    int     maxTokens = 8192;                        // 单次最大输出，思考模型需要留足空间
+    int     maxTokens = 16384;                       // 单次最大输出，思考模型需要给最终答案留足空间
+    QString ocrEngine = "api";                       // 文字提取：api 模型视觉识别（默认）/ local 本地 OCR
+    QString translateEngine = "api";                 // 截屏翻译：api 视觉模型直接翻译（默认）/ local 本地OCR+文本翻译
     QString translateTarget = QStringLiteral("auto");   // auto：中文→英文、其他→简体中文
     QString saveDir;  // 默认 ~/图片/截图
     // 快捷键（仅用于展示/Windows 注册；Linux Wayland 走 GNOME 自定义快捷键）

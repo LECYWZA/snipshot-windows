@@ -475,6 +475,23 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
                  QStringLiteral("可直接输入，也可点右侧下拉选择 GLM / DeepSeek / Qwen 等支持图片输入的模型。"));
         aiLay->addWidget(card);
 
+        QVBoxLayout* engineBody = nullptr;
+        QFrame* engineCard = makeCard(QStringLiteral("截图识别方式"),
+                                     QStringLiteral("本地 OCR 离线且速度快；模型视觉识别直接读图，对小字、复杂排版和混合语言更灵活，但会消耗模型额度且耗时更长。"), &engineBody);
+        m_ocrEngine = new StyledComboBox;
+        m_ocrEngine->addItem(QStringLiteral("本地 Windows OCR（离线）"), QStringLiteral("local"));
+        m_ocrEngine->addItem(QStringLiteral("模型 API 视觉识别（多模态模型）"), QStringLiteral("api"));
+        m_ocrEngine->setCurrentIndex(qMax(0, m_ocrEngine->findData(st.ocrEngine)));
+        addField(engineBody, QStringLiteral("文字提取（Alt+Shift+W）"), m_ocrEngine,
+                 QStringLiteral("选择模型 API 后，框选的图片会直接交给视觉模型提取文字，结果显示在可编辑文本栏并支持复制。"));
+        m_translateEngine = new StyledComboBox;
+        m_translateEngine->addItem(QStringLiteral("本地 OCR + 模型逐行翻译（原位覆盖）"), QStringLiteral("local"));
+        m_translateEngine->addItem(QStringLiteral("模型 API 直接识图翻译（文本结果）"), QStringLiteral("api"));
+        m_translateEngine->setCurrentIndex(qMax(0, m_translateEngine->findData(st.translateEngine)));
+        addField(engineBody, QStringLiteral("截屏翻译（Alt+Shift+Q）"), m_translateEngine,
+                 QStringLiteral("本地模式先用系统 OCR 定位每一行，再把文字交给模型翻译并原位覆盖；模型 API 模式由视觉模型直接理解整张选区图，译文显示在右侧文本栏。"));
+        aiLay->addWidget(engineCard);
+
         QVBoxLayout* genBody = nullptr;
         QFrame* genCard = makeCard(QStringLiteral("生成参数"),
                                    QStringLiteral("不同模型族的思考参数会按模型名称自动适配，普通 Instruct 模型也能直接使用。"), &genBody);
@@ -775,6 +792,8 @@ Settings SettingsDialog::collect() const {
     st.temperature = qBound(0.0, m_temperature->value(), 2.0);
     st.thinkingMode = m_thinking->currentData().toString();
     st.maxTokens = qBound(1024, m_maxTokens->value(), 131072);
+    st.ocrEngine = m_ocrEngine->currentData().toString();
+    st.translateEngine = m_translateEngine->currentData().toString();
     st.translateTarget = m_translateTarget->currentData().toString();
     st.saveDir = m_dir->text().trimmed();
     st.hkSnip = m_hkSnip->binding();

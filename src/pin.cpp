@@ -648,11 +648,11 @@ TranslatePinWindow::TranslatePinWindow(const QImage& img, const QRect& logicalRe
     auto* pl = new QVBoxLayout(m_panel);
     pl->setContentsMargins(10, 8, 10, 10);
     pl->setSpacing(6);
-    auto* panelTitle = new QLabel(m_translateMode ? QStringLiteral("译文文本（可编辑 / 复制）")
-                                                  : QStringLiteral("提取文字（可编辑 / 复制）"));
+    m_panelTitle = new QLabel(m_translateMode ? QStringLiteral("译文文本（可编辑 / 复制）")
+                                              : QStringLiteral("提取文字（可编辑 / 复制）"));
     m_textEdit = new QTextEdit;
     m_textEdit->setReadOnly(false);
-    pl->addWidget(panelTitle);
+    pl->addWidget(m_panelTitle);
     pl->addWidget(m_textEdit, 1);
     m_panel->hide();
 
@@ -958,6 +958,57 @@ void TranslatePinWindow::setMessage(const QString& text) {
     update();
 }
 
+void TranslatePinWindow::setDirectApiMode(bool translated) {
+    m_directApi = true;
+    m_directTranslated = translated;
+    if (m_toggle)
+        m_toggle->hide();
+    if (m_lang)
+        m_lang->hide();
+    if (m_panelTitle)
+        m_panelTitle->setText(translated ? QStringLiteral("AI 译文（可编辑 / 复制）")
+                                         : QStringLiteral("AI 提取文字（可编辑 / 复制）"));
+    setWindowTitle(translated ? QStringLiteral("AI 翻译") : QStringLiteral("AI 文字提取"));
+    m_message = translated ? QStringLiteral("AI 正在识图翻译…") : QStringLiteral("AI 正在识别文字…");
+    updateWindowLayout();
+    update();
+}
+
+void TranslatePinWindow::setDirectResult(const QString& text, bool translated) {
+    const QString clean = text.trimmed();
+    if (clean.isEmpty()) {
+        setMessage(translated ? QStringLiteral("模型未返回译文") : QStringLiteral("模型未识别到文字"));
+        return;
+    }
+    m_directApi = true;
+    m_directTranslated = translated;
+    m_message.clear();
+    m_showOriginal = false;
+    if (m_canvas)
+        m_canvas->setToolTip(QString());
+    if (translated) {
+        m_lines.clear();
+        m_texts = QStringList{clean};
+    } else {
+        m_texts.clear();
+        m_lines = QList<OcrLine>{OcrLine{QRect(QPoint(0, 0), m_img.size()), clean}};
+    }
+    m_panelEdited = false;
+    if (m_toggle)
+        m_toggle->hide();
+    if (m_lang)
+        m_lang->hide();
+    if (m_panelTitle)
+        m_panelTitle->setText(translated ? QStringLiteral("AI 译文（可编辑 / 复制）")
+                                         : QStringLiteral("AI 提取文字（可编辑 / 复制）"));
+    setWindowTitle(translated ? QStringLiteral("AI 翻译") : QStringLiteral("AI 文字提取"));
+    setTextPanelVisible(true);
+    updateCanvas();
+    update();
+    raise();
+    qInfo() << "AI 视觉结果:" << (translated ? "翻译" : "提取文字") << "字符数" << clean.size();
+}
+
 void TranslatePinWindow::applyTranslations(const QList<OcrLine>& lines,
                                             const QStringList& translations) {
     m_lines = lines;
@@ -1183,7 +1234,7 @@ void TranslatePinWindow::wheelEvent(QWheelEvent* e) {
 
 void TranslatePinWindow::contextMenuEvent(QContextMenuEvent* e) {
     QMenu menu(this);
-    if (m_translateMode)
+    if (m_translateMode && !m_lines.isEmpty())
         menu.addAction(m_showOriginal ? QStringLiteral("显示译文") : QStringLiteral("显示原文"),
                        this, [this]() { setShowOriginal(!m_showOriginal); });
 
@@ -1197,7 +1248,7 @@ void TranslatePinWindow::contextMenuEvent(QContextMenuEvent* e) {
     panel->setChecked(m_panelVisible);
     connect(panel, &QAction::toggled, this, [this](bool on) { setTextPanelVisible(on); });
 
-    if (m_translateMode && m_lang) {
+    if (m_translateMode && !m_directApi && m_lang) {
         QMenu* langMenu = menu.addMenu(QStringLiteral("翻译语言"));
         const QString current = m_lang->currentText();
         for (int i = 0; i < m_lang->count(); ++i) {
@@ -1213,7 +1264,7 @@ void TranslatePinWindow::contextMenuEvent(QContextMenuEvent* e) {
     menu.addAction(m_translateMode ? QStringLiteral("复制译文") : QStringLiteral("复制文字"), this, [this]() {
         copyPrimaryText();
     });
-    if (m_translateMode) {
+    if (m_translateMode && !m_lines.isEmpty()) {
         menu.addAction(QStringLiteral("复制原文"), this, [this]() {
             QApplication::clipboard()->setText(allSources());
         });

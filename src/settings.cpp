@@ -32,6 +32,12 @@ Settings Settings::load() {
     if (st.thinkingMode != "auto" && st.thinkingMode != "on" && st.thinkingMode != "off")
         st.thinkingMode = "auto";
     st.maxTokens = qBound(1024, s.value("api/maxTokens", st.maxTokens).toInt(), 131072);
+    st.ocrEngine = s.value("api/ocrEngine", st.ocrEngine).toString().toLower();
+    if (st.ocrEngine != "local" && st.ocrEngine != "api")
+        st.ocrEngine = "api";
+    st.translateEngine = s.value("api/translateEngine", st.translateEngine).toString().toLower();
+    if (st.translateEngine != "local" && st.translateEngine != "api")
+        st.translateEngine = "api";
     const bool autoTargetMigrated = s.value("translate/autoDefaultApplied", false).toBool();
     st.translateTarget = s.value("translate/target", st.translateTarget).toString();
     // 旧版本默认值是“简体中文”，导致中文截图翻成中文、看起来毫无变化。
@@ -76,6 +82,8 @@ void Settings::save() const {
     s.setValue("api/temperature", temperature);
     s.setValue("api/thinking", thinkingMode);
     s.setValue("api/maxTokens", maxTokens);
+    s.setValue("api/ocrEngine", ocrEngine);
+    s.setValue("api/translateEngine", translateEngine);
     s.setValue("translate/target", translateTarget);
     s.setValue("translate/autoDefaultApplied", true);
     s.setValue("save/dir", saveDir);

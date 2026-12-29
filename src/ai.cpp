@@ -9,6 +9,7 @@
 #include <QUrl>
 #include <QRegularExpression>
 #include <QDebug>
+#include <QTimer>
 #include "settings.h"
 
 Ai::Ai(QObject* parent) : QObject(parent) {}
@@ -88,7 +89,7 @@ static QString cleanModelText(QString text) {
     return text;
 }
 
-static QString extractMessageText(const QJsonObject& message) {
+static QString extractMessageText(const QJsonObject& message, bool fallbackReasoning = true) {
     const QJsonValue content = message.value(QStringLiteral("content"));
     QString text;
     if (content.isString()) {
@@ -105,7 +106,7 @@ static QString extractMessageText(const QJsonObject& message) {
             }
         }
     }
-    if (text.trimmed().isEmpty())
+    if (text.trimmed().isEmpty() && fallbackReasoning)
         text = message.value(QStringLiteral("reasoning_content")).toString();
     return text;
 }
@@ -254,9 +255,16 @@ void Ai::recognize(const QImage& img, const QString& mode) {
         prompt = QStringLiteral(
             "请提取图片中的全部文字，保持原来的段落与顺序。直接输出文字内容，不要任何解释、不要 markdown 代码块。");
     } else {
-        prompt = QStringLiteral(
-            "请识别图片中的文字并翻译：原文是中文则翻译成英文，原文是其他语言则翻译成简体中文。"
-            "只输出译文，不要输出原文，不要任何解释、不要 markdown 代码块。");
+        const QString wanted = st.translateTarget.trimmed();
+        if (wanted.isEmpty() || wanted.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0) {
+            prompt = QStringLiteral(
+                "请直接读取图片并翻译其中的文字：原文是中文则翻译成英文，原文是其他语言则翻译成简体中文。"
+                "保持原有段落与先后顺序；只输出译文，不要输出原文，不要任何解释、不要 markdown 代码块。");
+        } else {
+            prompt = QStringLiteral(
+                "请直接读取图片并识别其中的文字，逐行翻译成%1；如果某行本来就是%1则保持原样；"
+                "保持原有段落与先后顺序。只输出译文，不要输出原文，不要任何解释、不要 markdown 代码块。").arg(wanted);
+        }
     }
 
     auto* nam = new QNetworkAccessManager(this);
@@ -268,10 +276,33 @@ void Ai::recognize(const QImage& img, const QString& mode) {
     const QJsonObject body = baseRequest(img, prompt);
     qInfo() << "AI 图像请求: 模型" << st.model << "温度" << st.temperature
             << "思考" << st.thinkingMode << "max_tokens" << st.maxTokens << "模式" << mode;
-    QNetworkReply* reply = nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, mode, model = st.model]() {
+    postVision(nam, req, QJsonDocument(body).toJson(QJsonDocument::Compact), mode, st.model, 1);
+}
+
+void Ai::postVision(QNetworkAccessManager* nam, const QNetworkRequest& req, const QByteArray& payload,
+                    const QString& mode, const QString& model, int retriesLeft) {
+    QNetworkReply* reply = nam->post(req, payload);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, req, payload, mode, model, retriesLeft]() {
         const QByteArray raw = reply->readAll();
         if (reply->error() != QNetworkReply::NoError) {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const auto ne = reply->error();
+            const bool retryableStatus = status == 404 || status == 408 || status == 429 || status >= 500;
+            const bool retryableNetwork = ne == QNetworkReply::TimeoutError
+                                          || ne == QNetworkReply::ConnectionRefusedError
+                                          || ne == QNetworkReply::RemoteHostClosedError
+                                          || ne == QNetworkReply::HostNotFoundError
+                                          || ne == QNetworkReply::TemporaryNetworkFailureError
+                                          || ne == QNetworkReply::NetworkSessionFailedError
+                                          || ne == QNetworkReply::UnknownNetworkError;
+            if (retriesLeft > 0 && (retryableStatus || retryableNetwork)) {
+                qWarning() << "AI 请求临时失败，1.5 秒后重试:" << model << mode << "HTTP" << status << ne;
+                reply->deleteLater();
+                QTimer::singleShot(1500, this, [this, nam, req, payload, mode, model, retriesLeft]() {
+                    postVision(nam, req, payload, mode, model, retriesLeft - 1);
+                });
+                return;
+            }
             const QString err = QStringLiteral("API 请求失败: ") + replyErrorText(reply, raw);
             qWarning() << "AI 请求失败:" << model << mode << err;
             emit error(err);
@@ -289,16 +320,25 @@ void Ai::recognize(const QImage& img, const QString& mode) {
                 const QJsonObject choice = choices.first().toObject();
                 const QString finishReason = choice.value("finish_reason").toVariant().toString();
                 const QJsonObject m = choice.value("message").toObject();
-                QString text = cleanModelText(extractMessageText(m));
+                // 视觉接口只把最终 content 当作提取/翻译结果；reasoning_content 只是思考过程，
+                // 输出额度不足时它可能很长且并非译文，不能拿来冒充最终结果。
+                QString text = cleanModelText(extractMessageText(m, false));
                 if (finishReason == QStringLiteral("length"))
                     qWarning() << "AI 输出达到 max_tokens 上限，可能被截断:" << model << mode << text.size();
-                if (text.trimmed().isEmpty())
+                if (finishReason == QStringLiteral("length")) {
+                    const QString err = QStringLiteral("模型输出达到上限（finish_reason=length），最终结果可能不完整。"
+                                                       "请在 设置→AI 服务→生成参数 调大“最大输出 Token”，或关闭思考后再试");
+                    qWarning() << "AI 视觉请求未完整结束:" << model << mode << err;
+                    emit error(err);
+                } else if (text.trimmed().isEmpty()) {
                     qWarning() << "AI 返回空内容:" << model << mode << "finish" << finishReason;
-                emit done(text.trimmed());
+                    emit done(QString());
+                } else {
+                    emit done(text.trimmed());
+                }
             }
         }
         reply->deleteLater();
         nam->deleteLater();
     });
-    Q_UNUSED(mode);
 }

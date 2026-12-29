@@ -487,12 +487,38 @@ void App::startOverlay(CaptureSession::Mode mode) {
 
 void App::showPinWithOcr(const QImage& img, const QRect& rect, bool translateMode) {
 #ifdef Q_OS_WIN
-    // 截图定格 → 本地 OCR 拿行坐标 → 翻译模式逐行翻译并原位覆盖；
-    // 文字提取模式只把行文本填进可编辑的文本栏。
+    // 截图定格后可按设置选择本地 OCR，或直接把选区图片交给多模态模型识别。
     auto* pin = new TranslatePinWindow(img, rect, translateMode);
     PinManager::instance()->registerPin(pin);
 
     QPointer<TranslatePinWindow> guard(pin);
+    const Settings current = Settings::load();
+    const bool useApi = translateMode ? current.translateEngine == QStringLiteral("api")
+                                      : current.ocrEngine == QStringLiteral("api");
+    if (useApi) {
+        pin->setDirectApiMode(translateMode);
+        auto* ai = new Ai(pin);
+        connect(ai, &Ai::done, pin, [guard, ai, translateMode](const QString& text) {
+            ai->deleteLater();
+            if (!guard)
+                return;
+            guard->setDirectResult(text, translateMode);
+        });
+        connect(ai, &Ai::error, pin, [guard, ai, translateMode](const QString& err) {
+            ai->deleteLater();
+            if (!guard)
+                return;
+            guard->setMessage((translateMode ? QStringLiteral("AI 翻译失败：") : QStringLiteral("AI 识别失败："))
+                              + err.left(240));
+        });
+        qInfo() << "模型视觉识别:" << current.model << (translateMode ? "截屏翻译" : "文字提取")
+                << (translateMode ? current.translateTarget : QString());
+        ai->recognize(img, translateMode ? QStringLiteral("translate") : QStringLiteral("ocr"));
+        return;
+    }
+
+    // 本地 OCR：拿行坐标 → 翻译模式逐行交给模型翻译并原位覆盖；
+    // 文字提取模式只把行文本填进可编辑的文本栏。
     WindowsOcr::recognizeAsync(img, this, [guard](QList<OcrLine> lines, QString err) {
         if (!guard)
             return;

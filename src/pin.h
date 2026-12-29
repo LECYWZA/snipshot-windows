@@ -81,6 +81,9 @@ public:
     void setSourceLines(const QList<OcrLine>& lines);   // OCR 完成：开始翻译/填充文本
     void applyTranslations(const QList<OcrLine>& lines, const QStringList& translations);
     void setMessage(const QString& text);
+    // 模型视觉 API 直接识别/翻译：不经过本地 OCR 行坐标，结果放在右侧可编辑文本栏。
+    void setDirectApiMode(bool translated);
+    void setDirectResult(const QString& text, bool translated);
     void setBorderVisible(bool on) { m_border = on; updateWindowLayout(); }
     void setTargetLanguage(const QString& displayName);
     void showTextPanel(bool on) { setTextPanelVisible(on); }
@@ -133,10 +136,13 @@ private:
     class QTextEdit* m_textEdit = nullptr;
     class QLabel* m_canvas = nullptr;
     class QPushButton* m_panelBtn = nullptr;
+    class QLabel* m_panelTitle = nullptr;
     bool m_panelVisible = false;
     bool m_panelEdited = false;
     bool m_refreshingPanel = false;
     int m_translateGen = 0;
+    bool m_directApi = false;
+    bool m_directTranslated = false;
     static constexpr int kBarHeight = 30;
     static constexpr int kPanelWidth = 360;
 };

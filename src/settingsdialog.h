@@ -59,6 +59,8 @@ private:
     QDoubleSpinBox* m_temperature = nullptr;
     QComboBox* m_thinking = nullptr;
     QSpinBox* m_maxTokens = nullptr;
+    QComboBox* m_ocrEngine = nullptr;
+    QComboBox* m_translateEngine = nullptr;
     QComboBox* m_translateTarget = nullptr;
     QLineEdit* m_dir;
     QLineEdit* m_recordDir;
